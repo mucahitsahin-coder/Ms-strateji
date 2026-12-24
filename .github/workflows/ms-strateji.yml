@@ -1,0 +1,25 @@
+name: MS STRATEJI Bulut Sistemi
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  sistem-testi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Proje dosyalarini yukle
+        uses: actions/checkout@v6
+
+      - name: Python kontrolu
+        run: python3 --version
+
+      - name: MS STRATEJI sistemini baslat
+        run: python3 main.py
