@@ -1,0 +1,270 @@
+name: MS STRATEJI Akilli Internet Tarayicisi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-strateji-ibb-browser
+  cancel-in-progress: false
+
+jobs:
+  internet-tarayicisi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Tarayici altyapisi
+        run: |
+          python3 -m pip install playwright "psycopg[binary]"
+          python3 -m playwright install --with-deps chromium
+
+      - name: IBB kaynaklarini tara
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python3 <<'PY'
+          import os
+          from urllib.parse import urlparse, urldefrag
+
+          import psycopg
+          from playwright.sync_api import sync_playwright
+
+          SOURCES = {
+              "IBB-GUNDEM":
+                  "https://ibb.istanbul/ibb/buyuksehir-belediye-meclisi/meclis-gundemi-ve-komisyon-raporlari/",
+              "IBB-KARAR":
+                  "https://ibb.istanbul/ibb/buyuksehir-belediye-meclisi/meclis-kararlari-ve-karar-ozetleri/"
+          }
+
+          def allowed(url):
+              p = urlparse(url)
+              host = p.hostname or ""
+
+              return (
+                  p.scheme == "https"
+                  and not p.username
+                  and not p.password
+                  and p.port in (None, 443)
+                  and (
+                      host == "ibb.istanbul"
+                      or host.endswith(".ibb.istanbul")
+                      or host == "ibb.gov.tr"
+                      or host.endswith(".ibb.gov.tr")
+                  )
+              )
+
+          results = []
+
+          with psycopg.connect(
+              os.environ["DATABASE_URL"],
+              autocommit=True,
+              connect_timeout=15
+          ) as conn:
+
+              role = conn.execute(
+                  "SELECT current_user"
+              ).fetchone()[0]
+
+              if role != "ms_runner":
+                  raise RuntimeError("Yanlis baglanti hesabi")
+
+              with sync_playwright() as p:
+
+                  browser = p.chromium.launch(
+                      headless=True
+                  )
+
+                  for code, url in SOURCES.items():
+
+                      found = 0
+                      added = 0
+                      error = None
+                      requests = set()
+
+                      page = browser.new_page(
+                          locale="tr-TR"
+                      )
+
+                      def observe(request):
+                          if (
+                              request.resource_type in
+                              ("xhr", "fetch")
+                              and allowed(request.url)
+                          ):
+                              u = urlparse(request.url)
+                              requests.add(
+                                  u.hostname + u.path
+                              )
+
+                      page.on("request", observe)
+
+                      try:
+
+                          response = page.goto(
+                              url,
+                              wait_until="domcontentloaded",
+                              timeout=45000
+                          )
+
+                          if not response or response.status >= 400:
+                              raise RuntimeError(
+                                  "Sayfa erisim hatasi"
+                              )
+
+                          if not allowed(page.url):
+                              raise RuntimeError(
+                                  "Izin disi yonlendirme"
+                              )
+
+                          page.wait_for_timeout(8000)
+
+                          links = page.locator(
+                              "a[href]"
+                          ).evaluate_all(
+                              """elements => elements.map(
+                                  a => ({
+                                      url: a.href,
+                                      title: a.innerText
+                                  })
+                              )"""
+                          )
+
+                          documents = {}
+
+                          for item in links:
+
+                              link = urldefrag(
+                                  item["url"]
+                              )[0]
+
+                              if not allowed(link):
+                                  continue
+
+                              path = urlparse(
+                                  link
+                              ).path.lower()
+
+                              if not path.endswith(
+                                  (
+                                      ".pdf",
+                                      ".doc",
+                                      ".docx",
+                                      ".xls",
+                                      ".xlsx"
+                                  )
+                              ):
+                                  continue
+
+                              title = (
+                                  item["title"].strip()
+                                  or path.split("/")[-1]
+                              )
+
+                              documents[link] = title[:500]
+
+                          found = len(documents)
+
+                          with conn.transaction():
+
+                              for link, title in documents.items():
+
+                                  result = conn.execute(
+                                      """
+                                      INSERT INTO public.discovered_documents (
+                                          source_code,
+                                          agent_code,
+                                          title,
+                                          document_url,
+                                          listing_url,
+                                          status
+                                      )
+                                      VALUES (
+                                          %s,%s,%s,%s,%s,%s
+                                      )
+                                      ON CONFLICT DO NOTHING
+                                      """,
+                                      (
+                                          code,
+                                          "SIY-008",
+                                          title,
+                                          link,
+                                          url,
+                                          "discovered"
+                                      )
+                                  )
+
+                                  added += result.rowcount
+
+                          status = (
+                              "success"
+                              if found
+                              else "no_candidates"
+                          )
+
+                      except Exception as e:
+
+                          status = "failed"
+                          added = 0
+                          error = type(e).__name__
+
+                      finally:
+
+                          page.close()
+
+                      conn.execute(
+                          """
+                          INSERT INTO public.source_scan_logs (
+                              source_code,
+                              listing_url,
+                              status,
+                              documents_found,
+                              new_documents,
+                              error_message
+                          )
+                          VALUES (%s,%s,%s,%s,%s,%s)
+                          """,
+                          (
+                              code,
+                              url,
+                              status,
+                              found,
+                              added,
+                              error
+                          )
+                      )
+
+                      message = (
+                          f"{code}: {status} | "
+                          f"Bulunan: {found} | "
+                          f"Yeni: {added} | "
+                          f"Hata: {error or 'Yok'}"
+                      )
+
+                      print(message)
+                      results.append(message)
+
+                      for address in sorted(requests)[:30]:
+
+                          line = "Veri istegi: " + address
+                          print(line)
+                          results.append(line)
+
+                  browser.close()
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+
+              f.write(
+                  "# MS STRATEJI Akilli Tarayici Raporu\n\n"
+              )
+
+              for line in results:
+                  f.write("- " + line + "\n")
+
+          PY
