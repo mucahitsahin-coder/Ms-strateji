@@ -13,7 +13,7 @@ concurrency:
 jobs:
   belge-arsivleme:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Altyapi kurulumu
@@ -28,17 +28,19 @@ jobs:
           python3 <<'PY'
           import os
           import json
+          import time
           import hashlib
+
           from urllib.parse import urlparse, urldefrag
 
           import psycopg
           from psycopg.rows import dict_row
           from playwright.sync_api import sync_playwright
 
-          HOSTS = [
+          HOSTS = {
               "www.ibb.istanbul",
               "ibb.istanbul"
-          ]
+          }
 
           def allowed(url):
               p = urlparse(url)
@@ -58,142 +60,180 @@ jobs:
               )
 
           def route_handler(route):
-
               req = route.request
 
               if not allowed(req.url):
                   route.abort()
-
               elif req.resource_type in (
                   "image", "media", "font"
               ):
                   route.abort()
-
               else:
                   route.continue_()
 
-          def read_document(browser, document):
+          def read_document(browser, doc, summary):
 
-              original = urlparse(
-                  document["document_url"]
-              )
+              original = urlparse(doc["document_url"])
 
               if (
-                  not allowed(document["document_url"])
+                  not allowed(doc["document_url"])
                   or original.hostname not in HOSTS
               ):
                   raise ValueError("Izin disi kaynak")
 
-              for host in HOSTS:
+              path = original.path.rstrip("/")
+
+              addresses = list(dict.fromkeys([
+                  doc["document_url"],
+                  "https://www.ibb.istanbul" + path + "/",
+                  "https://ibb.istanbul" + path
+              ]))
+
+              last_error = "Icerik okunamadi"
+
+              for url in addresses:
 
                   page = browser.new_page(
                       locale="tr-TR",
                       service_workers="block"
                   )
 
-                  page.route(
-                      "**/*", route_handler
-                  )
+                  page.route("**/*", route_handler)
 
-                  url = (
-                      "https://" + host
-                      + original.path
-                  )
+                  stage = "baglanti"
 
                   try:
 
                       response = page.goto(
                           url,
                           wait_until="commit",
-                          timeout=40000
+                          timeout=25000
                       )
 
                       if not response:
-                          raise RuntimeError(
-                              "HTTP cevabi yok"
-                          )
+                          raise RuntimeError("HTTP cevabi yok")
 
-                      if response.status in (
-                          401, 403, 429
-                      ):
+                      summary.append(
+                          f"HTTP {response.status}: {url}"
+                      )
+
+                      if response.status in (401, 403, 429):
                           raise PermissionError(
-                              "HTTP " + str(response.status)
+                              f"HTTP {response.status}"
                           )
 
                       if response.status >= 400:
                           raise RuntimeError(
-                              "Sayfa erisim hatasi"
+                              f"HTTP {response.status}"
                           )
 
                       final = urlparse(page.url)
 
                       if (
-                          not allowed(page.url)
-                          or final.hostname not in HOSTS
-                          or final.path.rstrip("/")
-                          != original.path.rstrip("/")
+                          final.hostname not in HOSTS
+                          or not allowed(page.url)
+                          or final.path.rstrip("/") != path
                       ):
                           raise ValueError(
                               "Beklenmeyen yonlendirme"
                           )
 
-                      main = page.locator(
-                          "main"
-                      ).first
+                      stage = "sayfa-icerigi"
 
-                      main.wait_for(
-                          state="visible",
-                          timeout=25000
+                      page.wait_for_load_state(
+                          "domcontentloaded",
+                          timeout=20000
                       )
 
-                      page.wait_for_timeout(3000)
+                      page.wait_for_timeout(3500)
 
-                      text = main.inner_text(
-                          timeout=10000
-                      )
+                      data = page.evaluate("""
+                          () => {
+                              const root =
+                                  document.querySelector('main')
+                                  || document.querySelector(
+                                      '[role="main"]'
+                                  )
+                                  || document.querySelector(
+                                      'article'
+                                  );
+
+                              if (!root) return null;
+
+                              const copy = root.cloneNode(true);
+
+                              copy.querySelectorAll(
+                                  'nav,header,footer,script,style'
+                              ).forEach(e => e.remove());
+
+                              const links = Array.from(
+                                  root.querySelectorAll(
+                                      'a[href], iframe[src], embed[src]'
+                                  )
+                              ).map(e => e.href || e.src);
+
+                              return {
+                                  title: document.title,
+                                  text: copy.textContent || '',
+                                  links: links
+                              };
+                          }
+                      """)
+
+                      if not data:
+                          raise ValueError(
+                              "Ana icerik alani bulunamadi"
+                          )
 
                       text = "\n".join(
                           line.strip()
-                          for line in text.splitlines()
+                          for line in data["text"].splitlines()
                           if line.strip()
-                      )
-
-                      if len(text) < 100:
-                          raise ValueError(
-                              "Icerik yetersiz"
-                          )
-
-                      links = main.locator(
-                          "a[href]"
-                      ).evaluate_all(
-                          "elements => elements.map(a => a.href)"
                       )
 
                       pdfs = []
 
-                      for link in links:
+                      for link in data["links"]:
+
+                          if not link:
+                              continue
 
                           link = urldefrag(link)[0]
 
                           if not allowed(link):
                               continue
 
-                          if urlparse(
-                              link
-                          ).path.lower().endswith(".pdf"):
+                          p = urlparse(link).path.lower()
 
-                              pdfs.append(link)
+                          if not p.endswith(".pdf"):
+                              continue
 
-                      data = {
-                          "title": page.title(),
-                          "text": text,
-                          "pdf_candidates": sorted(
-                              set(pdfs)
+                          if "kadin_ve_cocuk_rapor" in p:
+                              continue
+
+                          pdfs.append(link)
+
+                      pdfs = sorted(set(pdfs))
+
+                      if len(text) < 100 and not pdfs:
+                          raise ValueError(
+                              "Metin ve PDF adayi yetersiz"
                           )
+
+                      result = {
+                          "title": data["title"],
+                          "text": text,
+                          "pdf_candidates": pdfs,
+                          "verification": "pending"
                       }
 
+                      summary.append(
+                          f"Icerik: {len(text)} karakter"
+                          f" | PDF adayi: {len(pdfs)}"
+                      )
+
                       return json.dumps(
-                          data,
+                          result,
                           ensure_ascii=False,
                           sort_keys=True
                       )
@@ -203,20 +243,25 @@ jobs:
 
                   except Exception as e:
 
-                      print(
-                          host,
-                          type(e).__name__
+                      last_error = (
+                          stage + ": "
+                          + type(e).__name__
+                          + " - "
+                          + str(e)[:250]
                       )
+
+                      summary.append(last_error)
 
                   finally:
                       page.close()
 
-              raise RuntimeError(
-                  "Belge okunamadi"
-              )
+                  time.sleep(2)
+
+              raise RuntimeError(last_error)
 
           summary = []
           failures = 0
+          successes = 0
 
           with psycopg.connect(
               os.environ["DATABASE_URL"],
@@ -230,9 +275,7 @@ jobs:
               ).fetchone()
 
               if role["role"] != "ms_runner":
-                  raise RuntimeError(
-                      "Yanlis baglanti hesabi"
-                  )
+                  raise RuntimeError("Yanlis baglanti rolu")
 
               documents = []
 
@@ -260,9 +303,7 @@ jobs:
                   documents.extend(rows)
 
               if not documents:
-                  raise RuntimeError(
-                      "Belge bulunamadi"
-                  )
+                  raise RuntimeError("Belge bulunamadi")
 
               with sync_playwright() as p:
 
@@ -270,29 +311,34 @@ jobs:
                       headless=True
                   )
 
-                  for document in documents:
+                  for doc in documents:
+
+                      summary.append(
+                          "\nBELGE: " + doc["title"]
+                      )
+
+                      stage = "belge-okuma"
 
                       try:
 
                           content = read_document(
-                              browser, document
+                              browser, doc, summary
                           )
 
                           raw = content.encode("utf-8")
 
                           if len(raw) > 1000000:
-                              raise ValueError(
-                                  "Boyut siniri"
-                              )
+                              raise ValueError("Boyut siniri")
 
                           fingerprint = hashlib.sha256(
                               raw
                           ).hexdigest()
 
+                          stage = "veritabani"
+
                           result = conn.execute(
                               """
-                              INSERT INTO
-                              public.document_versions (
+                              INSERT INTO public.document_versions (
                                   document_id,
                                   sha256,
                                   byte_count,
@@ -308,14 +354,14 @@ jobs:
                               ON CONFLICT DO NOTHING
                               """,
                               (
-                                  document["id"],
+                                  doc["id"],
                                   fingerprint,
                                   len(raw),
                                   content
                               )
                           )
 
-                          parsed = json.loads(content)
+                          successes += 1
 
                           state = (
                               "Yeni surum"
@@ -323,29 +369,34 @@ jobs:
                               else "Ayni surum"
                           )
 
-                          message = (
-                              document["source_code"]
+                          summary.append(
+                              doc["source_code"]
                               + " | " + state
                               + " | Bayt: "
                               + str(len(raw))
-                              + " | PDF adayi: "
-                              + str(len(
-                                  parsed["pdf_candidates"]
-                              ))
                           )
 
                       except Exception as e:
 
                           failures += 1
 
-                          message = (
-                              document["source_code"]
-                              + " | HATA: "
-                              + type(e).__name__
-                          )
+                          if stage == "veritabani":
+                              detail = (
+                                  getattr(e, "sqlstate", None)
+                                  or "SQLSTATE yok"
+                              )
+                          else:
+                              detail = str(e)[:300]
 
-                      print(message, flush=True)
-                      summary.append(message)
+                          summary.append(
+                              doc["source_code"]
+                              + " | HATA: "
+                              + stage
+                              + " | "
+                              + type(e).__name__
+                              + " | "
+                              + detail
+                          )
 
                   browser.close()
 
@@ -359,7 +410,13 @@ jobs:
                   "# MS STRATEJI Belge Arsiv Raporu\n\n"
               )
 
+              f.write(
+                  f"Basarili: {successes}\n\n"
+                  f"Basarisiz: {failures}\n\n"
+              )
+
               for line in summary:
+                  print(line)
                   f.write("- " + line + "\n")
 
           if failures:
