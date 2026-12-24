@@ -1,0 +1,368 @@
+name: MS STRATEJI Belge Arsiv Merkezi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-strateji-document-archive
+  cancel-in-progress: false
+
+jobs:
+  belge-arsivleme:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Altyapi kurulumu
+        run: |
+          python3 -m pip install playwright "psycopg[binary]"
+          python3 -m playwright install --with-deps chromium
+
+      - name: Belgeleri arsivle
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python3 <<'PY'
+          import os
+          import json
+          import hashlib
+          from urllib.parse import urlparse, urldefrag
+
+          import psycopg
+          from psycopg.rows import dict_row
+          from playwright.sync_api import sync_playwright
+
+          HOSTS = [
+              "www.ibb.istanbul",
+              "ibb.istanbul"
+          ]
+
+          def allowed(url):
+              p = urlparse(url)
+              host = p.hostname or ""
+
+              return (
+                  p.scheme == "https"
+                  and not p.username
+                  and not p.password
+                  and p.port in (None, 443)
+                  and (
+                      host == "ibb.istanbul"
+                      or host.endswith(".ibb.istanbul")
+                      or host == "ibb.gov.tr"
+                      or host.endswith(".ibb.gov.tr")
+                  )
+              )
+
+          def route_handler(route):
+
+              req = route.request
+
+              if not allowed(req.url):
+                  route.abort()
+
+              elif req.resource_type in (
+                  "image", "media", "font"
+              ):
+                  route.abort()
+
+              else:
+                  route.continue_()
+
+          def read_document(browser, document):
+
+              original = urlparse(
+                  document["document_url"]
+              )
+
+              if (
+                  not allowed(document["document_url"])
+                  or original.hostname not in HOSTS
+              ):
+                  raise ValueError("Izin disi kaynak")
+
+              for host in HOSTS:
+
+                  page = browser.new_page(
+                      locale="tr-TR",
+                      service_workers="block"
+                  )
+
+                  page.route(
+                      "**/*", route_handler
+                  )
+
+                  url = (
+                      "https://" + host
+                      + original.path
+                  )
+
+                  try:
+
+                      response = page.goto(
+                          url,
+                          wait_until="commit",
+                          timeout=40000
+                      )
+
+                      if not response:
+                          raise RuntimeError(
+                              "HTTP cevabi yok"
+                          )
+
+                      if response.status in (
+                          401, 403, 429
+                      ):
+                          raise PermissionError(
+                              "HTTP " + str(response.status)
+                          )
+
+                      if response.status >= 400:
+                          raise RuntimeError(
+                              "Sayfa erisim hatasi"
+                          )
+
+                      final = urlparse(page.url)
+
+                      if (
+                          not allowed(page.url)
+                          or final.hostname not in HOSTS
+                          or final.path.rstrip("/")
+                          != original.path.rstrip("/")
+                      ):
+                          raise ValueError(
+                              "Beklenmeyen yonlendirme"
+                          )
+
+                      main = page.locator(
+                          "main"
+                      ).first
+
+                      main.wait_for(
+                          state="visible",
+                          timeout=25000
+                      )
+
+                      page.wait_for_timeout(3000)
+
+                      text = main.inner_text(
+                          timeout=10000
+                      )
+
+                      text = "\n".join(
+                          line.strip()
+                          for line in text.splitlines()
+                          if line.strip()
+                      )
+
+                      if len(text) < 100:
+                          raise ValueError(
+                              "Icerik yetersiz"
+                          )
+
+                      links = main.locator(
+                          "a[href]"
+                      ).evaluate_all(
+                          "elements => elements.map(a => a.href)"
+                      )
+
+                      pdfs = []
+
+                      for link in links:
+
+                          link = urldefrag(link)[0]
+
+                          if not allowed(link):
+                              continue
+
+                          if urlparse(
+                              link
+                          ).path.lower().endswith(".pdf"):
+
+                              pdfs.append(link)
+
+                      data = {
+                          "title": page.title(),
+                          "text": text,
+                          "pdf_candidates": sorted(
+                              set(pdfs)
+                          )
+                      }
+
+                      return json.dumps(
+                          data,
+                          ensure_ascii=False,
+                          sort_keys=True
+                      )
+
+                  except PermissionError:
+                      raise
+
+                  except Exception as e:
+
+                      print(
+                          host,
+                          type(e).__name__
+                      )
+
+                  finally:
+                      page.close()
+
+              raise RuntimeError(
+                  "Belge okunamadi"
+              )
+
+          summary = []
+          failures = 0
+
+          with psycopg.connect(
+              os.environ["DATABASE_URL"],
+              connect_timeout=15,
+              autocommit=True,
+              row_factory=dict_row
+          ) as conn:
+
+              role = conn.execute(
+                  "SELECT current_user AS role"
+              ).fetchone()
+
+              if role["role"] != "ms_runner":
+                  raise RuntimeError(
+                      "Yanlis baglanti hesabi"
+                  )
+
+              documents = []
+
+              for source in (
+                  "IBB-KARAR",
+                  "IBB-GUNDEM"
+              ):
+
+                  rows = conn.execute(
+                      """
+                      SELECT
+                          id,
+                          source_code,
+                          title,
+                          document_url
+                      FROM public.discovered_documents
+                      WHERE status = 'discovered'
+                      AND source_code = %s
+                      ORDER BY discovered_at DESC, title
+                      LIMIT 2
+                      """,
+                      (source,)
+                  ).fetchall()
+
+                  documents.extend(rows)
+
+              if not documents:
+                  raise RuntimeError(
+                      "Belge bulunamadi"
+                  )
+
+              with sync_playwright() as p:
+
+                  browser = p.chromium.launch(
+                      headless=True
+                  )
+
+                  for document in documents:
+
+                      try:
+
+                          content = read_document(
+                              browser, document
+                          )
+
+                          raw = content.encode("utf-8")
+
+                          if len(raw) > 1000000:
+                              raise ValueError(
+                                  "Boyut siniri"
+                              )
+
+                          fingerprint = hashlib.sha256(
+                              raw
+                          ).hexdigest()
+
+                          result = conn.execute(
+                              """
+                              INSERT INTO
+                              public.document_versions (
+                                  document_id,
+                                  sha256,
+                                  byte_count,
+                                  content_type,
+                                  content_text,
+                                  analysis_status
+                              )
+                              VALUES (
+                                  %s,%s,%s,
+                                  'application/json',
+                                  %s,'pending'
+                              )
+                              ON CONFLICT DO NOTHING
+                              """,
+                              (
+                                  document["id"],
+                                  fingerprint,
+                                  len(raw),
+                                  content
+                              )
+                          )
+
+                          parsed = json.loads(content)
+
+                          state = (
+                              "Yeni surum"
+                              if result.rowcount == 1
+                              else "Ayni surum"
+                          )
+
+                          message = (
+                              document["source_code"]
+                              + " | " + state
+                              + " | Bayt: "
+                              + str(len(raw))
+                              + " | PDF adayi: "
+                              + str(len(
+                                  parsed["pdf_candidates"]
+                              ))
+                          )
+
+                      except Exception as e:
+
+                          failures += 1
+
+                          message = (
+                              document["source_code"]
+                              + " | HATA: "
+                              + type(e).__name__
+                          )
+
+                      print(message, flush=True)
+                      summary.append(message)
+
+                  browser.close()
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+
+              f.write(
+                  "# MS STRATEJI Belge Arsiv Raporu\n\n"
+              )
+
+              for line in summary:
+                  f.write("- " + line + "\n")
+
+          if failures:
+              raise SystemExit(1)
+
+          PY
