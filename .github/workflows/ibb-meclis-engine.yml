@@ -18,24 +18,24 @@ jobs:
     steps:
       - name: Tarayici kurulumu
         run: |
-          python3 -m pip install playwright "psycopg[binary]"
+          python3 -m pip install playwright beautifulsoup4 "psycopg[binary]"
           python3 -m playwright install --with-deps chromium
 
-      - name: Meclis belgelerini kesfet
+      - name: Meclis kaynaklarini tara
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           python3 <<'PY'
           import os
-          from urllib.parse import urlparse
+          import time
+          import re
+          from urllib.parse import urlparse, urljoin
 
           import psycopg
+          from bs4 import BeautifulSoup
           from playwright.sync_api import sync_playwright
 
-          BASE = (
-              "https://www.ibb.istanbul/ibb/"
-              "buyuksehir-belediye-meclisi/"
-          )
+          BASE = "/ibb/buyuksehir-belediye-meclisi/"
 
           SOURCES = {
               "IBB-KARAR":
@@ -43,6 +43,11 @@ jobs:
               "IBB-GUNDEM":
                   BASE + "meclis-gundemi-ve-komisyon-raporlari/"
           }
+
+          HOSTS = [
+              "www.ibb.istanbul",
+              "ibb.istanbul"
+          ]
 
           def allowed(url):
               p = urlparse(url)
@@ -62,37 +67,35 @@ jobs:
               )
 
           def route_handler(route):
-              if allowed(route.request.url):
-                  route.continue_()
-              else:
+              req = route.request
+
+              if not allowed(req.url):
                   route.abort()
 
-          def detail_links(page, source):
+              elif req.resource_type in (
+                  "image", "media", "font"
+              ):
+                  route.abort()
 
-              prefix = urlparse(source).path.rstrip("/") + "/"
+              else:
+                  route.continue_()
 
-              links = page.locator("a[href]").evaluate_all("""
-                  elements => elements.map(a => ({
-                      url: a.href,
-                      title: (a.innerText || "").trim()
-                  }))
-              """)
+          def extract_links(html, base, prefix):
+
+              soup = BeautifulSoup(html, "html.parser")
 
               documents = {}
 
-              for item in links:
+              for tag in soup.find_all("a", href=True):
 
-                  link = item["url"]
+                  link = urljoin(base, tag["href"])
 
                   if not allowed(link):
                       continue
 
                   p = urlparse(link)
 
-                  if p.hostname not in (
-                      "ibb.istanbul",
-                      "www.ibb.istanbul"
-                  ):
+                  if p.hostname not in HOSTS:
                       continue
 
                   if not p.path.startswith(prefix):
@@ -103,81 +106,121 @@ jobs:
                   if not slug or "/" in slug:
                       continue
 
-                  if item["title"].upper() != "DETAY":
+                  title = tag.get_text(
+                      " ", strip=True
+                  )
+
+                  if title.casefold() != "detay":
                       continue
 
                   clean = (
                       "https://www.ibb.istanbul"
-                      + p.path
+                      + p.path.rstrip("/")
                   )
 
-                  title = slug.replace("-", " ")
-
-                  documents[clean] = title[:500]
+                  documents[clean] = (
+                      slug.replace("-", " ")[:500]
+                  )
 
               return documents
 
-          def wait_links(page, source):
+          def scan(browser, prefix, summary):
 
-              for _ in range(15):
+              last_error = "Kaynak okunamadi"
 
-                  found = detail_links(page, source)
+              for host in HOSTS:
 
-                  if found:
-                      return found
+                  url = "https://" + host + prefix
 
-                  page.wait_for_timeout(1000)
+                  page = browser.new_page(
+                      locale="tr-TR",
+                      service_workers="block"
+                  )
 
-              return {}
+                  page.route("**/*", route_handler)
 
-          def next_page(page, source, previous):
+                  stage = "baglanti"
 
-              links = page.locator("a[href]")
+                  try:
 
-              for i in range(links.count()):
-
-                  item = links.nth(i)
-
-                  if not item.is_visible():
-                      continue
-
-                  if item.inner_text().strip() not in (
-                      "›", "»"
-                  ):
-                      continue
-
-                  href = item.evaluate("a => a.href")
-
-                  if not allowed(href):
-                      continue
-
-                  if (
-                      urlparse(href).path.rstrip("/")
-                      != urlparse(source).path.rstrip("/")
-                  ):
-                      continue
-
-                  item.click(timeout=5000)
-
-                  for _ in range(15):
-
-                      page.wait_for_timeout(1000)
-
-                      current = detail_links(
-                          page, source
+                      response = page.goto(
+                          url,
+                          wait_until="commit",
+                          timeout=40000
                       )
 
-                      if (
-                          current
-                          and set(current) != previous
-                      ):
-                          return current
+                      if not response:
+                          raise RuntimeError(
+                              "HTTP cevabi yok"
+                          )
 
-                  return {}
+                      summary.append(
+                          f"{host}: HTTP {response.status}"
+                      )
 
-              return {}
+                      if response.status in (401, 403, 429):
+                          return {}, f"HTTP {response.status}"
+
+                      if response.status >= 400:
+                          raise RuntimeError(
+                              f"HTTP {response.status}"
+                          )
+
+                      if not allowed(page.url):
+                          raise RuntimeError(
+                              "Izin disi yonlendirme"
+                          )
+
+                      stage = "icerik"
+
+                      page.locator("a[href]").filter(
+                          has_text=re.compile(
+                              r"^\s*detay\s*$", re.I
+                          )
+                      ).first.wait_for(
+                          state="attached",
+                          timeout=25000
+                      )
+
+                      page.wait_for_timeout(1500)
+
+                      documents = extract_links(
+                          page.content(),
+                          page.url,
+                          prefix
+                      )
+
+                      if documents:
+
+                          summary.append(
+                              f"{host}: "
+                              f"{len(documents)} detay bulundu"
+                          )
+
+                          return documents, None
+
+                      last_error = "Detay bulunamadi"
+
+                  except Exception as e:
+
+                      last_error = (
+                          stage + ": "
+                          + type(e).__name__
+                      )
+
+                      summary.append(
+                          host + " - " + last_error
+                      )
+
+                  finally:
+                      page.close()
+
+                  time.sleep(3)
+
+              return {}, last_error
 
           summary = []
+          failures = 0
 
           with psycopg.connect(
               os.environ["DATABASE_URL"],
@@ -200,173 +243,74 @@ jobs:
                       headless=True
                   )
 
-                  context = browser.new_context(
-                      locale="tr-TR",
-                      service_workers="block"
-                  )
+                  for code, prefix in SOURCES.items():
 
-                  context.route(
-                      "**/*", route_handler
-                  )
+                      listing = (
+                          "https://www.ibb.istanbul"
+                          + prefix
+                      )
 
-                  for code, source in SOURCES.items():
+                      summary.append("KAYNAK: " + code)
 
-                      found = 0
+                      documents, error = scan(
+                          browser, prefix, summary
+                      )
+
+                      found = len(documents)
                       added = 0
-                      error = None
 
-                      page = context.new_page()
+                      if found:
 
-                      try:
+                          try:
 
-                          response = page.goto(
-                              source,
-                              wait_until="domcontentloaded",
-                              timeout=45000
-                          )
+                              with conn.transaction():
 
-                          if (
-                              not response
-                              or response.status >= 400
-                          ):
-                              raise RuntimeError(
-                                  "Sayfa erisim hatasi"
+                                  for link, title in documents.items():
+
+                                      result = conn.execute(
+                                          """
+                                          INSERT INTO
+                                          public.discovered_documents (
+                                              source_code,
+                                              agent_code,
+                                              title,
+                                              document_url,
+                                              listing_url,
+                                              status
+                                          )
+                                          VALUES (
+                                              %s,%s,%s,%s,%s,%s
+                                          )
+                                          ON CONFLICT DO NOTHING
+                                          """,
+                                          (
+                                              code,
+                                              "SIY-008",
+                                              title,
+                                              link,
+                                              listing,
+                                              "discovered"
+                                          )
+                                      )
+
+                                      added += result.rowcount
+
+                              status = "success"
+
+                          except Exception as e:
+
+                              added = 0
+                              status = "failed"
+                              error = (
+                                  "veritabani: "
+                                  + type(e).__name__
                               )
 
-                          first = wait_links(
-                              page, source
-                          )
-
-                          documents = dict(first)
-
-                          summary.append(
-                              f"{code} ilk sayfa: "
-                              f"{len(first)} kayit"
-                          )
-
-                          if first:
-
-                              second = next_page(
-                                  page,
-                                  source,
-                                  set(first)
-                              )
-
-                              documents.update(second)
-
-                              summary.append(
-                                  f"{code} ikinci sayfa: "
-                                  f"{len(second)} kayit"
-                              )
-
-                          found = len(documents)
-
-                          with conn.transaction():
-
-                              for link, title in documents.items():
-
-                                  result = conn.execute(
-                                      """
-                                      INSERT INTO
-                                      public.discovered_documents (
-                                          source_code,
-                                          agent_code,
-                                          title,
-                                          document_url,
-                                          listing_url,
-                                          status
-                                      )
-                                      VALUES (%s,%s,%s,%s,%s,%s)
-                                      ON CONFLICT DO NOTHING
-                                      """,
-                                      (
-                                          code,
-                                          "SIY-008",
-                                          title,
-                                          link,
-                                          source,
-                                          "discovered"
-                                      )
-                                  )
-
-                                  added += result.rowcount
-
-                          status = (
-                              "success"
-                              if found
-                              else "no_candidates"
-                          )
-
-                          for link in list(documents)[:2]:
-
-                              detail = context.new_page()
-
-                              try:
-
-                                  response = detail.goto(
-                                      link,
-                                      wait_until="domcontentloaded",
-                                      timeout=20000
-                                  )
-
-                                  if (
-                                      not response
-                                      or response.status >= 400
-                                  ):
-                                      raise RuntimeError(
-                                          "Detay erisim hatasi"
-                                      )
-
-                                  detail.wait_for_timeout(3000)
-
-                                  summary.append(
-                                      "DETAY: " + detail.title()
-                                  )
-
-                                  pdf_links = detail.locator(
-                                      "a[href]"
-                                  ).evaluate_all("""
-                                      elements =>
-                                      elements.map(a => a.href)
-                                  """)
-
-                                  for pdf in sorted(set(pdf_links)):
-
-                                      if not allowed(pdf):
-                                          continue
-
-                                      path = urlparse(pdf).path.lower()
-
-                                      if not path.endswith(".pdf"):
-                                          continue
-
-                                      if "kadin_ve_cocuk_rapor" in path:
-                                          continue
-
-                                      summary.append(
-                                          "PDF ADAYI: " + pdf
-                                      )
-
-                              except Exception as e:
-
-                                  summary.append(
-                                      "DETAY HATA: "
-                                      + type(e).__name__
-                                  )
-
-                              finally:
-
-                                  detail.close()
-
-                      except Exception as e:
-
+                      else:
                           status = "failed"
-                          added = 0
-                          error = type(e).__name__
 
-                      finally:
-
-                          page.close()
+                      if status != "success":
+                          failures += 1
 
                       conn.execute(
                           """
@@ -382,7 +326,7 @@ jobs:
                           """,
                           (
                               code,
-                              source,
+                              listing,
                               status,
                               found,
                               added,
@@ -397,7 +341,6 @@ jobs:
                           f"Hata: {error or 'Yok'}"
                       )
 
-                  context.close()
                   browser.close()
 
           with open(
@@ -411,8 +354,10 @@ jobs:
               )
 
               for line in summary:
-
                   print(line)
                   f.write("- " + line + "\n")
+
+          if failures:
+              raise SystemExit(1)
 
           PY
