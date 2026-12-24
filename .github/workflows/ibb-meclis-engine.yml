@@ -1,0 +1,418 @@
+name: MS STRATEJI IBB Meclis Motoru
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-strateji-ibb-meclis
+  cancel-in-progress: false
+
+jobs:
+  meclis-arastirma:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Tarayici kurulumu
+        run: |
+          python3 -m pip install playwright "psycopg[binary]"
+          python3 -m playwright install --with-deps chromium
+
+      - name: Meclis belgelerini kesfet
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python3 <<'PY'
+          import os
+          from urllib.parse import urlparse
+
+          import psycopg
+          from playwright.sync_api import sync_playwright
+
+          BASE = (
+              "https://www.ibb.istanbul/ibb/"
+              "buyuksehir-belediye-meclisi/"
+          )
+
+          SOURCES = {
+              "IBB-KARAR":
+                  BASE + "meclis-kararlari-ve-karar-ozetleri/",
+              "IBB-GUNDEM":
+                  BASE + "meclis-gundemi-ve-komisyon-raporlari/"
+          }
+
+          def allowed(url):
+              p = urlparse(url)
+              host = p.hostname or ""
+
+              return (
+                  p.scheme == "https"
+                  and not p.username
+                  and not p.password
+                  and p.port in (None, 443)
+                  and (
+                      host == "ibb.istanbul"
+                      or host.endswith(".ibb.istanbul")
+                      or host == "ibb.gov.tr"
+                      or host.endswith(".ibb.gov.tr")
+                  )
+              )
+
+          def route_handler(route):
+              if allowed(route.request.url):
+                  route.continue_()
+              else:
+                  route.abort()
+
+          def detail_links(page, source):
+
+              prefix = urlparse(source).path.rstrip("/") + "/"
+
+              links = page.locator("a[href]").evaluate_all("""
+                  elements => elements.map(a => ({
+                      url: a.href,
+                      title: (a.innerText || "").trim()
+                  }))
+              """)
+
+              documents = {}
+
+              for item in links:
+
+                  link = item["url"]
+
+                  if not allowed(link):
+                      continue
+
+                  p = urlparse(link)
+
+                  if p.hostname not in (
+                      "ibb.istanbul",
+                      "www.ibb.istanbul"
+                  ):
+                      continue
+
+                  if not p.path.startswith(prefix):
+                      continue
+
+                  slug = p.path[len(prefix):].strip("/")
+
+                  if not slug or "/" in slug:
+                      continue
+
+                  if item["title"].upper() != "DETAY":
+                      continue
+
+                  clean = (
+                      "https://www.ibb.istanbul"
+                      + p.path
+                  )
+
+                  title = slug.replace("-", " ")
+
+                  documents[clean] = title[:500]
+
+              return documents
+
+          def wait_links(page, source):
+
+              for _ in range(15):
+
+                  found = detail_links(page, source)
+
+                  if found:
+                      return found
+
+                  page.wait_for_timeout(1000)
+
+              return {}
+
+          def next_page(page, source, previous):
+
+              links = page.locator("a[href]")
+
+              for i in range(links.count()):
+
+                  item = links.nth(i)
+
+                  if not item.is_visible():
+                      continue
+
+                  if item.inner_text().strip() not in (
+                      "›", "»"
+                  ):
+                      continue
+
+                  href = item.evaluate("a => a.href")
+
+                  if not allowed(href):
+                      continue
+
+                  if (
+                      urlparse(href).path.rstrip("/")
+                      != urlparse(source).path.rstrip("/")
+                  ):
+                      continue
+
+                  item.click(timeout=5000)
+
+                  for _ in range(15):
+
+                      page.wait_for_timeout(1000)
+
+                      current = detail_links(
+                          page, source
+                      )
+
+                      if (
+                          current
+                          and set(current) != previous
+                      ):
+                          return current
+
+                  return {}
+
+              return {}
+
+          summary = []
+
+          with psycopg.connect(
+              os.environ["DATABASE_URL"],
+              autocommit=True,
+              connect_timeout=15
+          ) as conn:
+
+              role = conn.execute(
+                  "SELECT current_user"
+              ).fetchone()[0]
+
+              if role != "ms_runner":
+                  raise RuntimeError(
+                      "Yanlis baglanti hesabi"
+                  )
+
+              with sync_playwright() as p:
+
+                  browser = p.chromium.launch(
+                      headless=True
+                  )
+
+                  context = browser.new_context(
+                      locale="tr-TR",
+                      service_workers="block"
+                  )
+
+                  context.route(
+                      "**/*", route_handler
+                  )
+
+                  for code, source in SOURCES.items():
+
+                      found = 0
+                      added = 0
+                      error = None
+
+                      page = context.new_page()
+
+                      try:
+
+                          response = page.goto(
+                              source,
+                              wait_until="domcontentloaded",
+                              timeout=45000
+                          )
+
+                          if (
+                              not response
+                              or response.status >= 400
+                          ):
+                              raise RuntimeError(
+                                  "Sayfa erisim hatasi"
+                              )
+
+                          first = wait_links(
+                              page, source
+                          )
+
+                          documents = dict(first)
+
+                          summary.append(
+                              f"{code} ilk sayfa: "
+                              f"{len(first)} kayit"
+                          )
+
+                          if first:
+
+                              second = next_page(
+                                  page,
+                                  source,
+                                  set(first)
+                              )
+
+                              documents.update(second)
+
+                              summary.append(
+                                  f"{code} ikinci sayfa: "
+                                  f"{len(second)} kayit"
+                              )
+
+                          found = len(documents)
+
+                          with conn.transaction():
+
+                              for link, title in documents.items():
+
+                                  result = conn.execute(
+                                      """
+                                      INSERT INTO
+                                      public.discovered_documents (
+                                          source_code,
+                                          agent_code,
+                                          title,
+                                          document_url,
+                                          listing_url,
+                                          status
+                                      )
+                                      VALUES (%s,%s,%s,%s,%s,%s)
+                                      ON CONFLICT DO NOTHING
+                                      """,
+                                      (
+                                          code,
+                                          "SIY-008",
+                                          title,
+                                          link,
+                                          source,
+                                          "discovered"
+                                      )
+                                  )
+
+                                  added += result.rowcount
+
+                          status = (
+                              "success"
+                              if found
+                              else "no_candidates"
+                          )
+
+                          for link in list(documents)[:2]:
+
+                              detail = context.new_page()
+
+                              try:
+
+                                  response = detail.goto(
+                                      link,
+                                      wait_until="domcontentloaded",
+                                      timeout=20000
+                                  )
+
+                                  if (
+                                      not response
+                                      or response.status >= 400
+                                  ):
+                                      raise RuntimeError(
+                                          "Detay erisim hatasi"
+                                      )
+
+                                  detail.wait_for_timeout(3000)
+
+                                  summary.append(
+                                      "DETAY: " + detail.title()
+                                  )
+
+                                  pdf_links = detail.locator(
+                                      "a[href]"
+                                  ).evaluate_all("""
+                                      elements =>
+                                      elements.map(a => a.href)
+                                  """)
+
+                                  for pdf in sorted(set(pdf_links)):
+
+                                      if not allowed(pdf):
+                                          continue
+
+                                      path = urlparse(pdf).path.lower()
+
+                                      if not path.endswith(".pdf"):
+                                          continue
+
+                                      if "kadin_ve_cocuk_rapor" in path:
+                                          continue
+
+                                      summary.append(
+                                          "PDF ADAYI: " + pdf
+                                      )
+
+                              except Exception as e:
+
+                                  summary.append(
+                                      "DETAY HATA: "
+                                      + type(e).__name__
+                                  )
+
+                              finally:
+
+                                  detail.close()
+
+                      except Exception as e:
+
+                          status = "failed"
+                          added = 0
+                          error = type(e).__name__
+
+                      finally:
+
+                          page.close()
+
+                      conn.execute(
+                          """
+                          INSERT INTO public.source_scan_logs (
+                              source_code,
+                              listing_url,
+                              status,
+                              documents_found,
+                              new_documents,
+                              error_message
+                          )
+                          VALUES (%s,%s,%s,%s,%s,%s)
+                          """,
+                          (
+                              code,
+                              source,
+                              status,
+                              found,
+                              added,
+                              error
+                          )
+                      )
+
+                      summary.append(
+                          f"{code}: {status} | "
+                          f"Bulunan: {found} | "
+                          f"Yeni: {added} | "
+                          f"Hata: {error or 'Yok'}"
+                      )
+
+                  context.close()
+                  browser.close()
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+
+              f.write(
+                  "# MS STRATEJI Meclis Kesif Raporu\n\n"
+              )
+
+              for line in summary:
+
+                  print(line)
+                  f.write("- " + line + "\n")
+
+          PY
