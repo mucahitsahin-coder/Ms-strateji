@@ -44,11 +44,14 @@ jobs:
               "v1beta/models/gemini-3.5-flash-lite:generateContent"
           )
 
-          ALLOWED_HOSTS = {
+                    ALLOWED_HOSTS = {
               "iett.istanbul",
               "www.iett.istanbul",
               "cdn.iski.istanbul",
-              "sehirplanlama.ibb.istanbul"
+              "sehirplanlama.ibb.istanbul",
+              "www.sayistay.gov.tr",
+              "sayistay.gov.tr",
+              "planaski.ibb.gov.tr"
           }
 
           def url_kontrol(url):
