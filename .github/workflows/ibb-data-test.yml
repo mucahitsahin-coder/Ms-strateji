@@ -1,0 +1,237 @@
+name: MS STRATEJI IBB Veri Merkezi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ibb-veri-testi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Tarayici kurulumu
+        run: |
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: IBB veri kaynaklarini incele
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          from urllib.parse import urlparse
+          from playwright.sync_api import sync_playwright
+
+          SOURCES = {
+              "ESKI-MECLIS":
+                  "https://application2.ibb.gov.tr/IBBWC/MeclisGundemi.aspx",
+              "YENI-KARAR":
+                  "https://www.ibb.istanbul/ibb/buyuksehir-belediye-meclisi/meclis-kararlari-ve-karar-ozetleri/",
+              "YENI-GUNDEM":
+                  "https://www.ibb.istanbul/ibb/buyuksehir-belediye-meclisi/meclis-gundemi-ve-komisyon-raporlari/"
+          }
+
+          def safe_url(url):
+              p = urlparse(url)
+              host = p.hostname or ""
+
+              return (
+                  p.scheme == "https"
+                  and not p.username
+                  and not p.password
+                  and (
+                      host == "ibb.istanbul"
+                      or host.endswith(".ibb.istanbul")
+                      or host == "ibb.gov.tr"
+                      or host.endswith(".ibb.gov.tr")
+                  )
+              )
+
+          def clean_url(url):
+              p = urlparse(url)
+              return p.netloc + p.path
+
+          results = []
+
+          with sync_playwright() as p:
+
+              browser = p.chromium.launch(
+                  headless=True
+              )
+
+              for name, url in SOURCES.items():
+
+                  results.append("\n## " + name)
+                  print(name, flush=True)
+
+                  requests = set()
+
+                  page = browser.new_page(
+                      locale="tr-TR",
+                      service_workers="block"
+                  )
+
+                  def route_handler(route):
+                      if safe_url(route.request.url):
+                          route.continue_()
+                      else:
+                          route.abort()
+
+                  page.route("**/*", route_handler)
+
+                  def observe(response):
+
+                      req = response.request
+
+                      if (
+                          safe_url(req.url)
+                          and req.resource_type in
+                          ("xhr", "fetch", "document")
+                      ):
+                          requests.add(
+                              str(response.status)
+                              + " "
+                              + req.method
+                              + " "
+                              + clean_url(req.url)
+                          )
+
+                  page.on("response", observe)
+
+                  try:
+
+                      response = page.goto(
+                          url,
+                          wait_until="domcontentloaded",
+                          timeout=45000
+                      )
+
+                      if not response:
+                          raise RuntimeError(
+                              "Sayfa cevabi yok"
+                          )
+
+                      results.append(
+                          "HTTP: " + str(response.status)
+                      )
+
+                      page.wait_for_timeout(7000)
+
+                      results.append(
+                          "Sayfa: " + page.title()
+                      )
+
+                      results.append(
+                          "Frame sayisi: "
+                          + str(len(page.frames))
+                      )
+
+                      for frame in page.frames:
+
+                          if not safe_url(frame.url):
+                              continue
+
+                          results.append(
+                              "\n### FRAME: "
+                              + clean_url(frame.url)
+                          )
+
+                          controls = frame.locator(
+                              "input:not([type=hidden]), "
+                              "select, button"
+                          ).evaluate_all("""
+                              elements => elements.map(e => ({
+                                  tag: e.tagName,
+                                  type: e.type || "",
+                                  id: e.id || "",
+                                  name: e.name || "",
+                                  placeholder:
+                                      e.placeholder || "",
+                                  text:
+                                      (e.innerText || "")
+                                      .trim().slice(0,120)
+                              }))
+                          """)
+
+                          for c in controls[:40]:
+
+                              results.append(
+                                  "KONTROL: " + str(c)
+                              )
+
+                          links = frame.locator(
+                              "a[href]"
+                          ).evaluate_all("""
+                              elements => elements.map(a => ({
+                                  url: a.href,
+                                  title:
+                                      (a.innerText || "").trim()
+                              }))
+                          """)
+
+                          for item in links:
+
+                              link = item["url"]
+                              title = item["title"]
+
+                              if not safe_url(link):
+                                  continue
+
+                              path = urlparse(link).path
+
+                              if (
+                                  path.lower().endswith(".pdf")
+                                  or re.search(
+                                      r"meclis|komisyon|gundem|karar",
+                                      path,
+                                      re.I
+                                  )
+                              ):
+                                  results.append(
+                                      "ADAY: "
+                                      + title[:120]
+                                      + " | "
+                                      + clean_url(link)
+                                  )
+
+                  except Exception as e:
+
+                      results.append(
+                          "HATA: "
+                          + type(e).__name__
+                      )
+
+                  finally:
+
+                      for request in sorted(requests)[:50]:
+
+                          results.append(
+                              "VERI ISTEGI: " + request
+                          )
+
+                      page.close()
+
+              browser.close()
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+
+              f.write(
+                  "# MS STRATEJI IBB Veri Teshisi\n\n"
+              )
+
+              for line in results:
+
+                  print(line)
+
+                  f.write(
+                      line.replace("\n", " ") + "\n\n"
+                  )
+
+          PY
