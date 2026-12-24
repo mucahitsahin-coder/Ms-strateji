@@ -1,0 +1,100 @@
+name: MS STRATEJI Baglanti Teshisi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  network-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Kurum baglantilarini kontrol et
+        run: |
+          python3 <<'PY'
+          import urllib.request
+          import urllib.error
+          import os
+          import time
+
+          sources = {
+              "IETT": "https://iett.istanbul/arsiv/38442/ettnn-2025-yl-faalyet-raporu-bb-meclsnde-onay",
+              "ISKI": "https://cdn.iski.istanbul/uploads/2025_MDB_Raporu_3be9ff342b.pdf",
+              "IBB MECLIS": "https://sehirplanlama.ibb.istanbul/meclise-iletilen-ve-onaylanan-planlar/"
+          }
+
+          results = []
+
+          for name, url in sources.items():
+
+              print("\n==============================")
+              print("KURUM:", name)
+              print("ADRES:", url)
+
+              start = time.monotonic()
+
+              try:
+
+                  request = urllib.request.Request(
+                      url,
+                      headers={
+                          "User-Agent":
+                              "MS-STRATEJI-Research/1.0"
+                      }
+                  )
+
+                  with urllib.request.urlopen(
+                      request, timeout=25
+                  ) as response:
+
+                      data = response.read(4096)
+
+                      message = (
+                          f"BASARILI - HTTP {response.status}"
+                          f" - Okunan veri: {len(data)} bayt"
+                          f" - Tur: {response.headers.get('Content-Type')}"
+                      )
+
+              except urllib.error.HTTPError as error:
+
+                  message = f"HTTP HATASI: {error.code}"
+
+              except urllib.error.URLError as error:
+
+                  message = (
+                      "BAGLANTI HATASI: "
+                      + str(error.reason)
+                  )
+
+              except Exception as error:
+
+                  message = (
+                      type(error).__name__
+                      + ": " + str(error)
+                  )
+
+              elapsed = round(
+                  time.monotonic() - start, 2
+              )
+
+              print(message)
+              print("Sure:", elapsed, "saniye")
+
+              results.append(
+                  f"- **{name}:** {message} "
+                  f"({elapsed} saniye)"
+              )
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+
+              f.write("# MS STRATEJI Baglanti Raporu\n\n")
+              f.write("\n".join(results))
+
+          PY
