@@ -1,0 +1,42 @@
+name: MS STRATEJI Veri Tabani Testi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  database-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: PostgreSQL kontrolu
+        run: psql --version
+
+      - name: Supabase baglanti testi
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PGCONNECT_TIMEOUT: "15"
+        run: |
+          echo "MS STRATEJI veri tabani testi"
+
+          ROLE=$(psql "$DATABASE_URL" -X -At -v ON_ERROR_STOP=1 -c "SELECT current_user;")
+
+          if [ "$ROLE" != "ms_runner" ]; then
+            echo "HATA: Yanlis baglanti hesabi."
+            exit 1
+          fi
+
+          COUNT=$(psql "$DATABASE_URL" -X -At -v ON_ERROR_STOP=1 -c "SELECT COUNT(*) FROM public.agents;")
+
+          echo "Veri tabani baglantisi basarili."
+          echo "Kayitli ajan sayisi: $COUNT"
+
+          if [ "$COUNT" != "37" ]; then
+            echo "HATA: Ajan sayisi beklenen degerde degil."
+            exit 1
+          fi
+
+          echo "MS STRATEJI testi basarili."
