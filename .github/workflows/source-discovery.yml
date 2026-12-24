@@ -1,0 +1,281 @@
+name: MS STRATEJI Kaynak Kesif Merkezi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-strateji-source-discovery
+  cancel-in-progress: false
+
+jobs:
+  kaynak-kesfi:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Kutuphaneleri kur
+        run: python3 -m pip install beautifulsoup4 "psycopg[binary]"
+
+      - name: Resmi kaynaklari tara
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python3 <<'PY'
+          import os
+          import re
+          import urllib.request
+          import urllib.error
+          from urllib.parse import urljoin, urlparse, urldefrag
+
+          import psycopg
+          from bs4 import BeautifulSoup
+
+          SOURCES = [
+              (
+                  "IBB-GUNDEM",
+                  "SIY-008",
+                  "https://ibb.istanbul/ibb/buyuksehir-belediye-meclisi/meclis-gundemi-ve-komisyon-raporlari/"
+              ),
+              (
+                  "IBB-KARAR",
+                  "SIY-008",
+                  "https://ibb.istanbul/ibb/buyuksehir-belediye-meclisi/meclis-kararlari-ve-karar-ozetleri/"
+              ),
+              (
+                  "IETT-RAPOR",
+                  "IETT-001",
+                  "https://iett.istanbul/icerik/Raporlar"
+              )
+          ]
+
+          DOMAINS = (
+              "ibb.istanbul",
+              "ibb.gov.tr",
+              "iett.istanbul",
+              "iett.gov.tr"
+          )
+
+          def allowed(url):
+              p = urlparse(url)
+              host = p.hostname or ""
+
+              return (
+                  p.scheme == "https"
+                  and not p.username
+                  and not p.password
+                  and p.port in (None, 443)
+                  and any(
+                      host == d or host.endswith("." + d)
+                      for d in DOMAINS
+                  )
+              )
+
+          class SafeRedirect(
+              urllib.request.HTTPRedirectHandler
+          ):
+              def redirect_request(
+                  self, req, fp, code, msg,
+                  headers, newurl
+              ):
+                  if not allowed(newurl):
+                      raise ValueError("Izin disi yonlendirme")
+
+                  return super().redirect_request(
+                      req, fp, code, msg,
+                      headers, newurl
+                  )
+
+          opener = urllib.request.build_opener(
+              SafeRedirect()
+          )
+
+          def discover(url):
+
+              if not allowed(url):
+                  raise ValueError("Izin disi kaynak")
+
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent":
+                          "MS-STRATEJI-Research/1.0"
+                  }
+              )
+
+              with opener.open(req, timeout=25) as response:
+
+                  if not allowed(response.geturl()):
+                      raise ValueError("Izin disi kaynak")
+
+                  base_url = response.geturl()
+
+                  raw = response.read(
+                      5 * 1024 * 1024 + 1
+                  )
+
+                  if len(raw) > 5 * 1024 * 1024:
+                      raise ValueError("Boyut siniri")
+
+                  if "html" not in response.headers.get(
+                      "Content-Type", ""
+                  ).lower():
+                      raise ValueError("HTML bekleniyordu")
+
+              soup = BeautifulSoup(raw, "html.parser")
+
+              documents = {}
+
+              for tag in soup.find_all("a", href=True):
+
+                  link = urldefrag(
+                      urljoin(base_url, tag["href"])
+                  )[0]
+
+                  if not allowed(link):
+                      continue
+
+                  path = urlparse(link).path.lower()
+
+                  if not path.endswith(
+                      (".pdf", ".docx", ".xlsx", ".doc", ".xls")
+                  ):
+                      continue
+
+                  title = tag.get_text(
+                      " ", strip=True
+                  ) or path.split("/")[-1]
+
+                  years = [
+                      int(y) for y in re.findall(
+                          r"\b20\d{2}\b", title
+                      )
+                  ]
+
+                  if years and max(years) < 2019:
+                      continue
+
+                  documents[link] = title[:500]
+
+              return documents
+
+          summary = []
+
+          with psycopg.connect(
+              os.environ["DATABASE_URL"],
+              connect_timeout=15,
+              autocommit=True
+          ) as conn:
+
+              role = conn.execute(
+                  "SELECT current_user"
+              ).fetchone()[0]
+
+              if role != "ms_runner":
+                  raise RuntimeError("Yanlis baglanti hesabi")
+
+              for code, agent, url in SOURCES:
+
+                  found = 0
+                  added = 0
+                  error = None
+
+                  print(code, "taraniyor")
+
+                  try:
+
+                      documents = discover(url)
+                      found = len(documents)
+
+                      status = (
+                          "success" if found
+                          else "no_candidates"
+                      )
+
+                      with conn.transaction():
+
+                          for link, title in documents.items():
+
+                              result = conn.execute(
+                                  """
+                                  INSERT INTO public.discovered_documents (
+                                      source_code,
+                                      agent_code,
+                                      title,
+                                      document_url,
+                                      listing_url,
+                                      status
+                                  )
+                                  VALUES (%s,%s,%s,%s,%s,%s)
+                                  ON CONFLICT DO NOTHING
+                                  """,
+                                  (
+                                      code,
+                                      agent,
+                                      title,
+                                      link,
+                                      url,
+                                      "discovered"
+                                  )
+                              )
+
+                              added += result.rowcount
+
+                  except Exception as e:
+
+                      status = "failed"
+                      added = 0
+                      error = type(e).__name__
+
+                      if isinstance(e, urllib.error.HTTPError):
+                          error += " HTTP " + str(e.code)
+
+                      elif isinstance(e, urllib.error.URLError):
+                          error += " " + type(e.reason).__name__
+
+                  conn.execute(
+                      """
+                      INSERT INTO public.source_scan_logs (
+                          source_code,
+                          listing_url,
+                          status,
+                          documents_found,
+                          new_documents,
+                          error_message
+                      )
+                      VALUES (%s,%s,%s,%s,%s,%s)
+                      """,
+                      (
+                          code,
+                          url,
+                          status,
+                          found,
+                          added,
+                          error
+                      )
+                  )
+
+                  message = (
+                      f"{code}: {status} | "
+                      f"Bulunan: {found} | "
+                      f"Yeni kayit: {added} | "
+                      f"Hata: {error or 'Yok'}"
+                  )
+
+                  print(message)
+                  summary.append(message)
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as f:
+
+              f.write("# MS STRATEJI Kaynak Kesif Raporu\n\n")
+
+              for line in summary:
+                  f.write("- " + line + "\n")
+
+          PY
