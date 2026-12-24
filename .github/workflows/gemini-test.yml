@@ -1,0 +1,76 @@
+name: MS STRATEJI Yapay Zeka Testi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gemini-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Gemini API baglanti testi
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          python3 <<'PY'
+          import os
+          import json
+          import urllib.request
+          import urllib.error
+
+          api_key = os.environ["GEMINI_API_KEY"]
+          model = "gemini-3.5-flash-lite"
+
+          url = (
+              "https://generativelanguage.googleapis.com/"
+              f"v1beta/models/{model}:generateContent"
+          )
+
+          payload = {
+              "contents": [{
+                  "parts": [{
+                      "text": "Sadece su mesaji yaz: MS STRATEJI yapay zeka baglantisi basarili."
+                  }]
+              }],
+              "generationConfig": {
+                  "maxOutputTokens": 256
+              }
+          }
+
+          request = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "x-goog-api-key": api_key
+              },
+              method="POST"
+          )
+
+          try:
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  result = json.load(response)
+
+              parts = result["candidates"][0]["content"]["parts"]
+              text = " ".join(
+                  p.get("text", "")
+                  for p in parts
+                  if not p.get("thought", False)
+              ).strip()
+
+              if not text:
+                  raise SystemExit("HATA: Model metin uretmedi.")
+
+              print("Model:", model)
+              print("Gemini cevabi:", text)
+              print("API baglantisi BASARILI.")
+
+          except urllib.error.HTTPError as error:
+              print("API HATA KODU:", error.code)
+              raise SystemExit(1)
+
+          PY
