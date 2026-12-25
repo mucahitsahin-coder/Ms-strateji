@@ -46,6 +46,7 @@ class Window:
         self.per_page = first_result["hitsPerPage"]
         self.next_page = 1
         self.ids = {}
+        self.records = {}
         if self.total >= CAP or self.pages >= 50:
             raise ValueError("Kapasite siniri: alt pencere ile kontrol gerekli")
         self.add(first_result)
@@ -60,7 +61,13 @@ class Window:
         if self.ids.keys() & new_ids.keys():
             raise ValueError("Sayfalar arasinda yinelenen belge ID")
         self.ids.update(new_ids)
+        self.records.update({str(h['id']): h for h in hits})
         self.next_page += 1
+
+    def target_records(self):
+        self.finish()  # Never export a partially collected window.
+        lo, hi = self.target
+        return [self.records[key] for key, stamp in self.ids.items() if lo <= stamp < hi]
 
     def finish(self):
         if len(self.ids) != self.total or self.next_page != max(1, self.pages) + 1:
@@ -106,7 +113,7 @@ def read_page(page, index, field, query, bounds, page_no):
     return results[0]
 
 
-def pilot(page, index, path, field, year, month):
+def pilot(page, index, path, field, year, month, *, collect=False):
     query, result, bounds = diagnose(page, index, path, field, year, month)
     window = Window(index, field, year, month, bounds, result)
     first_ids = dict(window.ids)
@@ -129,7 +136,8 @@ def pilot(page, index, path, field, year, month):
             print(f"SAYFA_OK: {index} {year}-{month:02d} {page_no}/{window.pages}", flush=True)
         finally:
             next_page.close()
-    return window.finish()
+    row = window.finish()
+    return (row, window.target_records()) if collect else row
 
 
 def run_window(browser, index, path, field, year, month):
