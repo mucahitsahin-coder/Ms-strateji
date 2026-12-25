@@ -8,6 +8,10 @@ on:
         description: 'Asama 52/A (salt okunur pilot)'
         type: boolean
         default: false
+      arsiv_onhazirlik:
+        description: 'Asama 52/B (tek pencere, yazmadan prova)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,7 +40,7 @@ jobs:
         run: python -m unittest discover -s tests
 
       - name: İBB tarih filtrelerini doğrula
-        if: ${{ !inputs.arsiv_pilot }}
+        if: ${{ !inputs.arsiv_pilot && !inputs.arsiv_onhazirlik }}
         run: python scripts/ibb_tarih_filtre.py
 
       - name: Arşiv pilotu (52/A)
@@ -49,4 +53,17 @@ jobs:
         with:
           name: asama-52a-pilot-raporu
           path: pilot-rapor/envanter.csv
+          retention-days: 7
+
+      - name: Arşiv aktarım provası (52/B)
+        if: inputs.arsiv_onhazirlik
+        run: python -m scripts.ibb_arsiv_dry_run
+
+      - name: 52/B prova raporu
+        if: ${{ always() && inputs.arsiv_onhazirlik }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: asama-52b-aktarim-provasi
+          path: arsiv-hazirlik/
+          if-no-files-found: warn
           retention-days: 7
