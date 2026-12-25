@@ -10,7 +10,7 @@ permissions:
 jobs:
   envanter:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Python kurulumu
@@ -18,148 +18,180 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Kutuphane kurulumu
-        run: pip install requests
+      - name: Tarayici kurulumu
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
 
-      - name: IBB API envanteri
+      - name: IBB arsiv envanteri
         run: |
           python - <<'PY'
-          import requests
           import json
-          import time
+          import re
+          from playwright.sync_api import sync_playwright
 
-          API = "https://search.ibb.istanbul/multi-search"
+          base = (
+              "https://www.ibb.istanbul/ibb/"
+              "buyuksehir-belediye-meclisi/"
+          )
 
-          SOURCES = {
+          sources = {
               "IBB-KARAR": {
+                  "url": base + "meclis-kararlari-ve-karar-ozetleri/",
                   "index": "meclis-karar",
                   "date": "tarih"
               },
               "IBB-GUNDEM": {
+                  "url": base + "meclis-gundemi-ve-komisyon-raporlari/",
                   "index": "meclis-gundem",
                   "date": "baslama"
               }
           }
 
-          session = requests.Session()
-
-          session.headers.update({
-              "Content-Type": "application/json",
-              "Accept": "application/json",
-              "Origin": "https://www.ibb.istanbul",
-              "Referer": "https://www.ibb.istanbul/",
-              "User-Agent": "MS-STRATEJI-Archive/1.0"
-          })
-
-          def search(config, page=1, order="desc"):
-              payload = {
-                  "queries": [{
-                      "q": "",
-                      "indexUid": config["index"],
-                      "facets": [],
-                      "hitsPerPage": 20,
-                      "page": page,
-                      "sort": [
-                          config["date"] + ":" + order
-                      ]
-                  }]
-              }
-
-              response = session.post(
-                  API,
-                  json=payload,
-                  timeout=60
-              )
-
-              print("HTTP:", response.status_code)
-
-              response.raise_for_status()
-
-              result = response.json()
-
-              if not result.get("results"):
-                  raise RuntimeError("API sonuc listesi bos")
-
-              data = result["results"][0]
-
-              if "hits" not in data:
-                  raise RuntimeError(
-                      json.dumps(data, ensure_ascii=False)
-                  )
-
-              return data
-
           errors = 0
 
-          for source, config in SOURCES.items():
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
 
-              print("\n" + "=" * 65)
-              print("KAYNAK:", source)
-              print("=" * 65)
+              for source, config in sources.items():
+                  print("\n" + "=" * 65)
+                  print("KAYNAK:", source)
 
-              try:
-                  first = search(config)
+                  page = browser.new_page()
+                  captured = []
 
-                  print("TOPLAM BELGE:", first.get("totalHits"))
-                  print("TAHMINI TOPLAM:", first.get("estimatedTotalHits"))
-                  print("TOPLAM SAYFA:", first.get("totalPages"))
-                  print("SAYFA BASINA:", first.get("hitsPerPage"))
-                  print("API ALANLARI:", list(first.keys()))
+                  def capture(response):
+                      if (
+                          response.url ==
+                          "https://search.ibb.istanbul/multi-search"
+                          and response.status == 200
+                      ):
+                          try:
+                              data = response.json()
 
-                  hits = first.get("hits", [])
+                              for result in data.get("results", []):
+                                  if (
+                                      result.get("indexUid")
+                                      == config["index"]
+                                  ):
+                                      captured.append(result)
 
-                  print("ILK SAYFA BELGE:", len(hits))
+                          except Exception as e:
+                              print("YANIT OKUMA HATASI:", str(e))
 
-                  if hits:
-                      print("BELGE ALANLARI:")
-                      print(list(hits[0].keys()))
+                  page.on("response", capture)
 
-                      print("ORNEK BELGE:")
-                      print(
-                          json.dumps(
+                  try:
+                      response = page.goto(
+                          config["url"],
+                          wait_until="domcontentloaded",
+                          timeout=60000
+                      )
+
+                      print("SAYFA HTTP:", response.status)
+
+                      page.get_by_text(
+                          "DETAY", exact=True
+                      ).first.wait_for(timeout=30000)
+
+                      page.wait_for_timeout(3000)
+
+                      results = [
+                          r for r in captured
+                          if r.get("hits")
+                      ]
+
+                      if not results:
+                          raise RuntimeError(
+                              "Arama sonucu yakalanamadi"
+                          )
+
+                      result = results[-1]
+
+                      print("TOPLAM BELGE:", result.get("totalHits"))
+                      print("TOPLAM SAYFA:", result.get("totalPages"))
+                      print("TAHMINI TOPLAM:", result.get("estimatedTotalHits"))
+                      print("YANIT ALANLARI:", list(result.keys()))
+
+                      hits = result.get("hits", [])
+
+                      print("SAYFA BELGE SAYISI:", len(hits))
+
+                      if hits:
+                          print("BELGE ALANLARI:", list(hits[0].keys()))
+
+                          print("ORNEK BELGE:")
+                          print(json.dumps(
                               hits[0],
                               ensure_ascii=False,
                               indent=2
-                          )[:12000]
+                          )[:12000])
+
+                      print("ILK SAYFA TARIHLERI:")
+
+                      for hit in hits:
+                          print(hit.get(config["date"]))
+
+                      buttons = page.locator(
+                          "a, button"
+                      ).filter(
+                          has_text=re.compile(r"^\s*2\s*$")
                       )
 
-                  time.sleep(2)
+                      if buttons.count() == 1:
+                          previous = len(captured)
 
-                  second = search(config, page=2)
+                          buttons.first.click()
 
-                  print(
-                      "IKINCI SAYFA BELGE:",
-                      len(second.get("hits", []))
-                  )
+                          for _ in range(30):
+                              page.wait_for_timeout(1000)
 
-                  time.sleep(2)
+                              if len(captured) > previous:
+                                  break
 
-                  oldest = search(config, order="asc")
+                          new_results = [
+                              r for r in captured[previous:]
+                              if r.get("hits")
+                          ]
 
-                  old_hits = oldest.get("hits", [])
+                          if new_results:
+                              second = new_results[-1]
 
-                  print("EN ESKI BELGELER:")
+                              print(
+                                  "IKINCI SAYFA BELGE:",
+                                  len(second.get("hits", []))
+                              )
 
-                  for hit in old_hits[:3]:
-                      print(
-                          json.dumps(
-                              hit,
-                              ensure_ascii=False,
-                              indent=2
-                          )[:6000]
-                      )
+                              print("IKINCI SAYFA ORNEK:")
 
-                  print("ENVANTER BASARILI")
+                              print(json.dumps(
+                                  second["hits"][0],
+                                  ensure_ascii=False,
+                                  indent=2
+                              )[:6000])
 
-              except Exception as e:
-                  errors += 1
-                  print("HATA:", type(e).__name__, str(e))
+                          else:
+                              raise RuntimeError(
+                                  "Ikinci sayfa yaniti alinamadi"
+                              )
+                      else:
+                          raise RuntimeError(
+                              "Ikinci sayfa butonu bulunamadi"
+                          )
 
-              time.sleep(2)
+                      print("ENVANTER BASARILI")
 
-          print("\n" + "=" * 65)
-          print("TOPLAM KAYNAK:", len(SOURCES))
-          print("BASARILI:", len(SOURCES) - errors)
+                  except Exception as e:
+                      errors += 1
+                      print("HATA:", str(e))
+
+                  finally:
+                      page.close()
+
+              browser.close()
+
+          print("\nTOPLAM KAYNAK:", len(sources))
+          print("BASARILI:", len(sources) - errors)
           print("HATALI:", errors)
 
           if errors:
