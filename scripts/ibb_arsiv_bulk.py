@@ -22,6 +22,11 @@ TRANSIENT = {408, 500, 502, 503, 504}
 TERMINAL = {"completed", "empty"}
 MAX_ATTEMPTS = 3
 MAX_BYTES = 1_500_000
+DB_SOFT_LIMIT = 350 * 1024 * 1024
+
+
+class CapacityLimit(RuntimeError):
+    pass
 
 
 class ApiFailure(RuntimeError):
@@ -86,7 +91,16 @@ class Api:
             raise ValueError("Kuyruk güncellemesi doğrulanmadı")
         return output[0]
 
+    def check_capacity(self):
+        size = self.request("POST", "rpc/ms_arsiv_kapasite", data={})
+        if type(size) is not int or size < 0:
+            raise ValueError("Veritabani boyutu dogrulanamadi")
+        if size >= DB_SOFT_LIMIT:
+            raise CapacityLimit("Veritabani koruma sinirina ulasildi (350 MiB)")
+        return size
+
     def save(self, records):
+        self.check_capacity()
         results = self.request("POST", "rpc/ms_arsiv_grup_kaydet", data={"p_records":records})
         if not isinstance(results,list) or len(results)!=len(records):
             raise ValueError("Eksik kayıt yanıtı")
@@ -115,13 +129,13 @@ def scan_month(browser,index,year,month, *, run=run_with_retry):
     details, hits = [], []
     def walk(lo,hi):
         def operation(page,index,path,field,year,month):
-            return pilot(page,index,path,field,year,month,collect=True,target=(lo,hi),max_pages=7)
+            return pilot(page,index,path,field,year,month,collect=True,target=(lo,hi),max_pages=49 if (hi-lo).days==1 else 7)
         try:
             info, records = run(browser,operation,index,path,field,year,month)
         except WindowCapacityError:
             days=(hi-lo).days
             if days<2:
-                raise ValueError("Tek günlük pencere kapasitesi aşıldı; manuel kontrol")
+                raise WindowCapacityError("Tek günlük pencere kapasitesi aşıldı; manuel kontrol")
             mid=lo+(hi-lo)//2
             walk(lo,mid)
             walk(mid,hi)
@@ -176,6 +190,10 @@ def process(api,browser,row, *, scan=scan_month):
         api.patch(row,status="completed" if records else "empty",checked_at=now(),last_error=None,
                   total_records=len(records),saved_records=saved,new_versions=versions,scan_details=details)
         print(f"ARSIV_OK: {key} kayit={saved} yeni_surum={versions}",flush=True)
+    except CapacityLimit:
+        api.patch(row,status="retry",attempts=attempts-1,last_error="CapacityLimit",checked_at=now())
+        print(f"ARSIV_DURDU: {key} veritabani kapasite korumasi",flush=True)
+        raise
     except Exception as exc:
         # Only known transient failures are eligible for a later retry. Never log raw
         # database responses, page text, keys, or request objects.
@@ -202,6 +220,7 @@ def main():
     print(f"ARSIV_KUYRUK: secilen={len(windows)} mod={args.mode}",flush=True)
     if not windows:
         return
+    print(f"ARSIV_KAPASITE: {api.check_capacity()} byte",flush=True)
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True)
         try:
