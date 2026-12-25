@@ -3,6 +3,17 @@ name: MS STRATEJI OCR Merkezi
 on:
   workflow_dispatch:
     inputs:
+      source:
+        description: OCR kaynak katalogu
+        required: true
+        default: ALL
+        type: choice
+        options:
+          - ALL
+          - IBB-GUNDEM
+          - IETT-RAPOR
+          - ISKI-RAPOR
+          - ISKI-SP-RAPOR
       page_limit:
         description: Islenecek sayfa sayisi
         required: true
@@ -56,11 +67,13 @@ jobs:
           tesseract --version
           tesseract --list-langs
           python -m py_compile scripts/pdf_ocr.py
+          python -m unittest discover -s tests_pdf -p test_ocr_queue.py
 
       - name: Belgeleri OCR ile oku
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          OCR_SOURCE: ${{ inputs.source }}
           OCR_PAGE_LIMIT: ${{ inputs.page_limit }}
           PYTHONUNBUFFERED: "1"
           OMP_THREAD_LIMIT: "2"

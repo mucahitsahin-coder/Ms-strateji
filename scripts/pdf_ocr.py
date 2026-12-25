@@ -30,6 +30,9 @@ HEADERS = {
 }
 
 LIMIT = int(os.getenv("OCR_PAGE_LIMIT", "3"))
+SOURCE = os.getenv("OCR_SOURCE", "ALL")
+if SOURCE not in ("ALL", "IBB-GUNDEM", "IETT-RAPOR", "ISKI-RAPOR", "ISKI-SP-RAPOR"):
+    raise SystemExit("OCR kaynagi gecersiz")
 
 if not 1 <= LIMIT <= 100:
     raise SystemExit("Sayfa siniri gecersiz")
@@ -52,32 +55,42 @@ def check(response, stage):
         )
 
 
-def get_pdf():
+def expected_pages(record):
+    pages = record["page_contents"] or []
+    expected = {page["page"] for page in pages if page.get("ocr_required", False)}
+    return expected or set(range(1, record["page_count"] + 1))
 
-    response = requests.get(
-        f"{REST}/pdf_archive",
-        headers=HEADERS,
-        params={
-            "select": (
-                "id,storage_path,sha256,"
-                "page_count,file_name,page_contents"
-            ),
+
+def get_pdf():
+    # A finished OCR document must not block later documents.
+    offset = 0
+    while True:
+        params = {
+            "select": "id,storage_path,sha256,page_count,file_name,page_contents,source_code",
             "status": "eq.ocr_required",
             "order": "created_at.asc,id.asc",
-            "limit": 1
-        },
-        timeout=60,
-        allow_redirects=False
-    )
-
-    check(response, "PDF listesi")
-
-    records = response.json()
-
-    if not records:
-        return None
-
-    return records[0]
+            "limit": 1,
+            "offset": offset
+        }
+        if SOURCE != "ALL":
+            params["source_code"] = "eq." + SOURCE
+        response = requests.get(
+            f"{REST}/pdf_archive",
+            headers=HEADERS,
+            params=params,
+            timeout=60,
+            allow_redirects=False
+        )
+        check(response, "PDF listesi")
+        records = response.json()
+        if not records:
+            return None
+        record = records[0]
+        expected = expected_pages(record)
+        completed = get_completed_pages(record)
+        if expected - completed:
+            return record, expected, completed
+        offset += 1
 
 
 def get_completed_pages(record):
@@ -257,28 +270,14 @@ def main():
 
     print("MS STRATEJI OCR MERKEZI")
 
-    record = get_pdf()
+    selection = get_pdf()
 
-    if not record:
+    if not selection:
         print("OCR bekleyen PDF bulunamadi")
         return
 
-    pages = record["page_contents"] or []
-
-    expected = {
-        page["page"]
-        for page in pages
-        if page.get("ocr_required", False)
-    }
-
-    if not expected:
-
-        expected = set(
-            range(1, record["page_count"] + 1)
-        )
-
-    completed = get_completed_pages(record)
-
+    record, expected, completed = selection
+    print("Kaynak:", record["source_code"])
     remaining = sorted(
         expected - completed
     )
