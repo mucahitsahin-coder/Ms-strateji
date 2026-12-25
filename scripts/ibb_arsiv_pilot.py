@@ -155,7 +155,8 @@ def main():
         browser = pw.chromium.launch(headless=True)
         for index, (path, field) in SOURCES.items():
             for year, month in WINDOWS:
-                page = browser.new_page(locale="tr-TR", timezone_id="Europe/Istanbul")
+                context = browser.new_context(locale="tr-TR", timezone_id="Europe/Istanbul")
+                page = context.new_page()
                 try:
                     row = pilot(page, index, path, field, year, month)
                 except Exception as exc:
@@ -165,7 +166,7 @@ def main():
                            "durum": "KONTROL_GEREKIYOR",
                            "hata": f"{type(exc).__name__}: {str(exc).splitlines()[0]}"}
                 finally:
-                    page.close()
+                    context.close()
                 rows.append(row)
                 print("PILOT:", json.dumps(row, ensure_ascii=False), flush=True)
         browser.close()
