@@ -72,7 +72,7 @@ Bu belge bir plan olup otomatik taramayı veya Supabase yazımını başlatmaz.
 ## Sonraki aşama
 
 Aşama 52/A için ayrı pilot workflow ve testler; 52/B ancak pilot sonuçları
-ve kullanıcı onayıyla. Ana dalda bu belge dışında otomatik arşiv etkinleştirilmez.
+ve kullanıcı onayıyla. Ana dalda zamanlama ancak canlı aktarım ve kota denetiminden sonra etkinleştirilir.
 
 ## 52/B toplu aktarım motoru (25 Aralık 2026)
 
@@ -82,8 +82,9 @@ ve kullanıcı onayıyla. Ana dalda bu belge dışında otomatik arşiv etkinle�
   `ibb-tarih-filtre-teshis.yml`, `arsiv_toplu=true`.
 - `pilot` iki Haziran 2019 penceresini; `next` bekleyen en yakın iki kapalı
   ay/kaynak penceresini seçer. Aralık 2026 ancak ay bittikten sonra seçilir.
-- Yedi sayfayı aşan pencere iki tarih parçasına bölünür; tam gün sınırında
-  kapasite veya doğrulama sorunu incelemeye bırakılır. Bütün hedef ay
+- Yedi sayfayı aşan pencere iki tarih parçasına bölünür; tek günde
+  gerekirse 49 sayfaya kadar doğrulanmış ileri arayüz adımları kullanılır.
+  Kalan kapasite veya doğrulama sorunu incelemeye bırakılır. Bütün hedef ay
   doğrulanmadan hiçbir belge yazılmaz.
 - 20 kayıt/1,5 MB sınırına göre atomik gruplar; mevcut kayıt fonksiyonu ve hash
   doğrulaması. Kısmi aktarım tekrar başlatıldığında aynı belgeler güvenle
@@ -93,4 +94,8 @@ ve kullanıcı onayıyla. Ana dalda bu belge dışında otomatik arşiv etkinle�
   güvenli duruş. Manuel kontrol kayıtları otomatik olarak yeniden başlatılmaz.
 - Gündemler yalnız üstveri ve ek referanslarıyla envantere girer. PDF bağlantısı
   çözümleme ve OCR ayrı aşamadır. Mevcut dönem sonradan kaynak güncellenirse
-  ayrı güncelleme taraması gerekir. Otomatik zamanlama henüz etkin değil.
+  ayrı güncelleme taraması gerekir. Planlı çalışma ana dalda günlük 05:17 İstanbul saati (02:17 UTC), iki
+  pencere ile sınırlıdır. 350 MiB DB koruma eşiği sunucu boyutunun
+  kontrolüyle uygulanır; bu tam bir Supabase faturalama ölçümü değildir.
+  GitHub harcama limiti $0 olarak doğrulandı. Yeni tarih ve PDF iş akışları
+  ayrı aşamalardır.
