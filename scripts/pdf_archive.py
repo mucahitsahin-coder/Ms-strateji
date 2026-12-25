@@ -32,7 +32,7 @@ DB_SOFT_LIMIT = 350 * 1024 * 1024
 STORAGE_SOFT_LIMIT = 650 * 1024 * 1024
 SOURCE = os.getenv("PDF_SOURCE", "IBB-GUNDEM")
 LIMIT = int(os.getenv("PDF_LIMIT", "2"))
-if SOURCE not in ("IBB-GUNDEM", "IETT-RAPOR", "ISKI-RAPOR") or not 1 <= LIMIT <= 4:
+if SOURCE not in ("IBB-GUNDEM", "IETT-RAPOR", "ISKI-RAPOR", "ISKI-SP-RAPOR") or not 1 <= LIMIT <= 4:
     raise ValueError("Gecersiz arsiv kapsamı")
 
 TABLE = "/rest/v1/pdf_archive"
@@ -197,10 +197,18 @@ def check_capacity(additional_bytes=0, text_bytes=0):
 
 
 def approved_url(url, source):
-    if source not in ("IBB-GUNDEM", "IETT-RAPOR", "ISKI-RAPOR") or not isinstance(url, str):
+    if source not in ("IBB-GUNDEM", "IETT-RAPOR", "ISKI-RAPOR", "ISKI-SP-RAPOR") or not isinstance(url, str):
         raise ValueError("Beklenmeyen PDF kaynagi")
     if any(ord(c) < 32 or ord(c) == 127 for c in url):
         raise ValueError("Beklenmeyen PDF adresi")
+    if source == "ISKI-SP-RAPOR":
+        if url not in {
+            "https://www.sp.gov.tr/wp-content/uploads/2026/10/GrUqOstratejik_plan_2026_2030.pdf",
+            "https://www.sp.gov.tr/wp-content/uploads/2026/11/iski_26_pp.pdf",
+            "https://www.sp.gov.tr/wp-content/uploads/2026/11/iski_frr_25.pdf",
+        }:
+            raise ValueError("Beklenmeyen resmi rapor adresi")
+        return url
     host, prefix = {
         "IBB-GUNDEM": ("uploads.ibb.istanbul", "/uploads/"),
         "IETT-RAPOR": ("iett.istanbul", "/BBImages/Slider/Image/"),
