@@ -27,5 +27,8 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Tarih sınırlarını test et
+        run: python -m unittest discover -s tests
+
       - name: İBB tarih filtrelerini doğrula
         run: python scripts/ibb_tarih_filtre.py

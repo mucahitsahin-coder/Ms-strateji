@@ -1,5 +1,8 @@
 """İBB meclis listelerini yalnızca halka açık arama üzerinden sınar."""
-from playwright.sync_api import sync_playwright
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from playwright.sync_api import expect, sync_playwright
 
 BASE = "https://www.ibb.istanbul/ibb/buyuksehir-belediye-meclisi/"
 SEARCH = "https://search.ibb.istanbul/multi-search"
@@ -36,26 +39,33 @@ def diagnose(page, index, path, field):
     with page.expect_response(matches, timeout=60000) as pending:
         page.goto(BASE + path, wait_until="domcontentloaded", timeout=90000)
     response = pending.value
-    result = next(r for r in response.json()["results"] if r["indexUid"] == index)
-    print("::notice::", index, result["hits"][0][field])
+    if not response.ok or not any(
+        r["indexUid"] == index and r["hits"] for r in response.json()["results"]
+    ):
+        raise RuntimeError("İlk arama sonucu alınamadı")
     page.get_by_text("DETAY", exact=True).first.wait_for()
     panel = page.get_by_role("button", name="Filtreleri Göster", exact=True)
     if panel.is_visible():
         panel.click()
     toggle = page.get_by_role("button", name="Filtreleme için tarih aralığı seçin", exact=True)
     toggle.click(timeout=8000)
-    from playwright.sync_api import expect
     expect(toggle).to_have_attribute("aria-expanded", "true")
-    page.wait_for_timeout(500)
-    print("::notice::", index, repr(toggle.evaluate("e=>e.parentElement.innerHTML.slice(350,3000)")))
-    print("::notice::", index, repr(page.locator("body").inner_text()[:800]))
+    start = page.locator("input#dateFrom[type=date]:visible")
+    end = page.locator("input#dateTo[type=date]:visible")
+    start.fill("2026-06-01")
+    end.fill("2026-06-30")
+    end.blur()
+    expect(start).to_have_value("2026-06-01")
+    expect(end).to_have_value("2026-06-30")
+    expect(page.get_by_text("DETAY", exact=True).first.locator("xpath=ancestor::tr[1]")).to_contain_text(
+        "Haz 2026", timeout=15000
+    )
+    print(f"::notice::{index} arayüzünde Haziran 2026 doğrulandı")
     check_month(page, response.request, index, field, 2019, 6)
     check_month(page, response.request, index, field, 2026, 6)
 
 
 def check_month(page, request, index, field, year, month):
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
     zone = ZoneInfo("Europe/Istanbul")
     start = int(datetime(year, month, 1, tzinfo=zone).timestamp() * 1000)
     end = int(datetime(year + month // 12, month % 12 + 1, 1, tzinfo=zone).timestamp() * 1000)
