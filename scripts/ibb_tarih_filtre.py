@@ -3,7 +3,7 @@ import calendar
 import json
 import re
 import time as clock
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, expect, sync_playwright
@@ -72,6 +72,22 @@ def covers_month(query, index, field, first, after):
     # refuse a broader or incomplete range and trim locally after pagination.
     return (midnight_ms(first - timedelta(days=2)) <= lo <= midnight_ms(first)
             and midnight_ms(after) <= hi <= midnight_ms(after + timedelta(days=2)))
+
+
+def ui_date_bounds(start, end):
+    """Observed date picker uses inclusive UTC-midnight bounds."""
+    return (int(datetime.combine(start,time.min,timezone.utc).timestamp()*1000),
+            int(datetime.combine(end,time.min,timezone.utc).timestamp()*1000)+1)
+
+
+def exact_ui_query(query,index,field,start,end):
+    if (query.get("indexUid") != index or query.get("page") != 1
+            or query.get("q", "") or query.get("sort") != [f"{field}:desc"]):
+        return False
+    try:
+        return filter_window(query.get("filter"),field) == ui_date_bounds(start,end)
+    except ValueError:
+        return False
 
 
 def validate_result(result, index, field, bounds, expected_page=1):
@@ -320,7 +336,7 @@ def initial_search(page, index, path, field, year, month):
         trace.report(year, month, phase, result)
 
 
-def diagnose(page, index, path, field, year, month, *, target=None):
+def diagnose(page, index, path, field, year, month, *, target=None, ui_dates=None):
     first, after = target or month_window(year, month)
     initial_search(page, index, path, field, year, month)
     page.get_by_text("DETAY", exact=True).first.wait_for(timeout=30000)
@@ -332,8 +348,10 @@ def diagnose(page, index, path, field, year, month, *, target=None):
     expect(toggle).to_have_attribute("aria-expanded", "true")
     start = page.locator("input#dateFrom[type=date]:visible")
     end = page.locator("input#dateTo[type=date]:visible")
-    start_value = (first - timedelta(days=1)).isoformat()
-    end_value = after.isoformat()
+    left,right = ui_dates or (first-timedelta(days=1),after)
+    start_value,end_value = left.isoformat(),right.isoformat()
+    predicate = (lambda q: exact_ui_query(q,index,field,left,right)) if ui_dates else (
+        lambda q: covers_month(q,index,field,first,after))
 
     def apply_dates():
         start.fill(start_value)
@@ -341,12 +359,12 @@ def diagnose(page, index, path, field, year, month, *, target=None):
         end.blur()
 
     response = wait_search_response(
-        page, index, lambda query: covers_month(query, index, field, first, after),
+        page, index, predicate,
         apply_dates, "Tarih filtresi",
     )
     expect(start).to_have_value(start_value)
     expect(end).to_have_value(end_value)
-    query = next(q for q in queries(response, index) if covers_month(q, index, field, first, after))
+    query = next(q for q in queries(response, index) if predicate(q))
     bounds = filter_window(query["filter"], field)
     results = [r for r in response.json()["results"] if r.get("indexUid") == index]
     if len(results) != 1:
