@@ -1,6 +1,6 @@
 """Controlled monthly archive writer. No model calls; no agenda PDF downloads."""
 import argparse
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 import re
@@ -12,7 +12,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from playwright.sync_api import sync_playwright
 from scripts.ibb_arsiv_payload import payload, SOURCE_CODES
 from scripts.ibb_arsiv_pilot import pilot, WindowCapacityError
-from scripts.ibb_tarih_filtre import SOURCES, ZONE, month_window, run_with_retry, SearchTransientError
+from scripts.ibb_tarih_filtre import SOURCES, ZONE, month_window, run_with_retry, SearchTransientError, ui_date_bounds
 
 PROJECT_URL = "https://wsmfqymouyptmvrktxgu.supabase.co"
 QUEUE = "ms_arsiv_ay_kuyrugu"
@@ -20,7 +20,7 @@ INDEX = {v: k for k, v in SOURCE_CODES.items()}
 PILOT = (("IBB-KARAR", "2019-06-01"), ("IBB-GUNDEM", "2019-06-01"))
 TRANSIENT = {408, 500, 502, 503, 504}
 TERMINAL = {"completed", "empty"}
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 4
 MAX_BYTES = 1_500_000
 DB_SOFT_LIMIT = 350 * 1024 * 1024
 
@@ -127,12 +127,44 @@ def scan_month(browser,index,year,month, *, run=run_with_retry):
     path, field = SOURCES[index]
     first, after = month_window(year,month)
     details, hits = [], []
+    def exact_partition(lo,hi,parent_total):
+        # Partition observed inclusive UTC-midnight ranges into disjoint chunks.
+        # Calendar dates alone leave time gaps: accept the split only when the
+        # fully verified child counts equal the original parent count.
+        if lo>=hi or parent_total>=1000:
+            raise WindowCapacityError("Tek tarih veya kaynak sayim siniri; manuel kontrol")
+        mid=lo+(hi-lo)//2
+        count=exact_walk(lo,mid)+exact_walk(mid+timedelta(days=1),hi)
+        if count!=parent_total:
+            raise ValueError("Alt UTC araliklari ust toplamla eslesmedi; eksik olabilecek belge")
+        print(f"ARALIK_UYUMLU: {lo} / {hi} toplam={count}",flush=True)
+        return count
+    def exact_walk(lo,hi):
+        def operation(page,index,path,field,year,month):
+            return pilot(page,index,path,field,year,month,collect=True,target=(first,after),
+                         ui_dates=(lo,hi),max_pages=7)
+        try:
+            info,records=run(browser,operation,index,path,field,year,month)
+        except WindowCapacityError as exc:
+            if exc.bounds!=ui_date_bounds(lo,hi) or type(exc.total) is not int:
+                raise
+            return exact_partition(lo,hi,exc.total)
+        if info["durum"] not in ("TAMAMLANDI","BOS_DOGRULANDI") or info["hedef_ay"]!=len(records):
+            raise ValueError("Eksik UTC alt penceresi")
+        details.append({"ui_from":lo.isoformat(),"ui_to":hi.isoformat(),**info})
+        hits.extend(records)
+        return info["arayuz_toplami"]
     def walk(lo,hi):
         def operation(page,index,path,field,year,month):
-            return pilot(page,index,path,field,year,month,collect=True,target=(lo,hi),max_pages=49 if (hi-lo).days==1 else 7)
+            return pilot(page,index,path,field,year,month,collect=True,target=(lo,hi),max_pages=7)
         try:
             info, records = run(browser,operation,index,path,field,year,month)
-        except WindowCapacityError:
+        except WindowCapacityError as exc:
+            left=lo-timedelta(days=1)
+            if index=="meclis-karar" and (lo,hi)==(first,after) and (
+                    exc.bounds==ui_date_bounds(left,hi) and type(exc.total) is int and exc.total<1000):
+                exact_partition(left,hi,exc.total)
+                return
             days=(hi-lo).days
             if days<2:
                 raise WindowCapacityError("Tek günlük pencere kapasitesi aşıldı; manuel kontrol")
