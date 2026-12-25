@@ -19,3 +19,9 @@ where source_code='ISKI-RAPOR' and status='discovered'
 and document_url ~* '^https://cdn\.iski\.istanbul/uploads/[^/?#]+\.pdf$'
 on conflict(document_id,pdf_url) do nothing;
 ```
+
+## Alternatif resmî katalog (bağımsız manuel pilot)
+
+Cumhurbaşkanlığı Strateji ve Bütçe Başkanlığı `www.sp.gov.tr` portalındaki İSKİ 2026-2030 Stratejik Planı, 2026 Performans Programı ve 2025 Faaliyet Raporu ayrı `ISKI-SP-RAPOR` kaynağına eklendi. Yalnızca üç doğrulanmış katalog bağlantısı kabul edilir; henüz indirme doğrulanmadı. Otomatik zamanlama eklenmedi; GitHub Actions üzerinden elle kaynak seçilir. Kaynak sayfaları:
+- https://www.sp.gov.tr/stratejik_plan/2026-2030-donemi-istanbul-iski-genel-mudurlugu-stratejik-plani/
+- https://www.sp.gov.tr/stratejik_plan/2021-2025-donemi-istanbul-iski-genel-mudurlugu-stratejik-plani/
