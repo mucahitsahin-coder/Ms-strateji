@@ -2,6 +2,9 @@
 name: MS STRATEJI IBB Tarih Filtre Teshis
 
 on:
+  push:
+    branches: ['codex/52a-arsiv-pilot']
+    paths: ['.github/workflows/ibb-tarih-filtre-teshis.yml']
   workflow_dispatch:
     inputs:
       arsiv_pilot:
@@ -33,17 +36,29 @@ jobs:
           persist-credentials: false
 
       - name: Tarih sınırlarını test et
+        id: unit_tests
         run: python -m unittest discover -s tests
+
+      - name: Haziran 2019 gündem (hedefli teşhis)
+        if: github.event_name == 'push'
+        continue-on-error: true
+        run: |
+          status=0
+          python -m scripts.ibb_arsiv_pilot --case meclis-gundem 2019-06 || status=$?
+          if [ -f pilot-rapor/envanter.csv ]; then
+            mv pilot-rapor/envanter.csv pilot-rapor/hedefli-envanter.csv
+          fi
+          exit "$status"
 
       - name: İBB tarih filtrelerini doğrula
         run: python scripts/ibb_tarih_filtre.py
 
       - name: Arşiv pilotu (52/A)
-        if: inputs.arsiv_pilot
+        if: ${{ !cancelled() && steps.unit_tests.outcome == 'success' && (github.event_name == 'push' || inputs.arsiv_pilot) }}
         run: python -m scripts.ibb_arsiv_pilot
 
       - name: Pilot raporu
-        if: ${{ always() && inputs.arsiv_pilot }}
+        if: ${{ always() && (github.event_name == 'push' || inputs.arsiv_pilot) }}
         uses: actions/upload-artifact@v4
         with:
           name: asama-52a-pilot-raporu
