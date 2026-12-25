@@ -126,15 +126,26 @@ def read_page(page, index, field, query, bounds, page_no):
 def pilot(page, index, path, field, year, month):
     query, result, bounds = diagnose(page, index, path, field, year, month)
     window = Window(index, field, year, month, bounds, result)
-    if window.pages > 1:
-        wait_visible_result(page, result)
+    first_ids = dict(window.ids)
+    # The UI was observed to drop the filter after a pagination click.
+    # Reopen the ordinary public form for each target page, validate its
+    # fresh first page, and click the target page directly with the filter set.
     for page_no in range(2, window.pages + 1):
-        result = read_page(page, index, field, query, bounds, page_no)
-        window.add(result)
-        print(f"SAYFA_OK: {index} {year}-{month:02d} {page_no}/{window.pages}", flush=True)
-        # The validated public response is authoritative. The site can paint
-        # a different first card; do not make a specific slug a gate after paging.
-        # The next visible control and matched response prove the next request.
+        next_page = page.context.new_page()
+        try:
+            fresh_q, fresh_result, fresh_bounds = diagnose(next_page,index,path,field,year,month)
+            if (fresh_bounds != bounds or
+                not same_query(fresh_q, query, field, bounds, 1) or
+                (fresh_result["totalHits"],fresh_result["totalPages"],fresh_result["hitsPerPage"])
+                != (window.total,window.pages,window.per_page) or
+                {str(h["id"]):h[field] for h in fresh_result["hits"]} != first_ids):
+                raise ValueError("Sayfalar arasinda ilk sayfa veya filtre degisti")
+            wait_visible_result(next_page, fresh_result)
+            result = read_page(next_page,index,field,fresh_q,bounds,page_no)
+            window.add(result)
+            print(f"SAYFA_OK: {index} {year}-{month:02d} {page_no}/{window.pages}", flush=True)
+        finally:
+            next_page.close()
     return window.finish()
 
 
