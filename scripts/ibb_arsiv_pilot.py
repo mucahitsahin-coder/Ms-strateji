@@ -24,7 +24,10 @@ def same_query(q, original, field, bounds, page_no):
             return False
     except ValueError:
         return False
-    omit = {"page", "filter"}
+    # Highlight and facet-output settings may differ during pagination.
+    # Do not accept unknown query constraints or any changed search/sort/page size.
+    presentation = {"facets", "attributesToHighlight", "highlightPreTag", "highlightPostTag"}
+    omit = {"page", "filter"} | presentation
     return {k: v for k, v in q.items() if k not in omit} == {
         k: v for k, v in original.items() if k not in omit
     }
@@ -72,18 +75,46 @@ class Window:
         }
 
 
+def wait_visible_result(page, result):
+    # Network response can arrive before the search component has painted the new page.
+    # Confirm a public detail link from that response is actually visible.
+    if not result["hits"]:
+        return
+    slug = result["hits"][0].get("slug")
+    if not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", slug):
+        raise ValueError("Sonuc baglantisi dogrulanamadi")
+    page.locator(f'a[href$="/{slug}"]:visible, a[href$="/{slug}/"]:visible').first.wait_for(
+        timeout=15000
+    )
+
+
 def read_page(page, index, field, query, bounds, page_no):
     # Click the public pagination control; never replay the request/credentials.
     locator = page.locator("a:visible, button:visible").filter(
         has_text=re.compile(rf"^\s*{page_no}\s*$")
     )
     expect(locator).to_have_count(1, timeout=15000)
-    with page.expect_response(
-        lambda r: any(same_query(q, query, field, bounds, page_no) for q in queries(r, index)),
-        timeout=30000,
-    ) as pending:
-        locator.click()
-    response = pending.value
+    observed = []
+    def matches(response):
+        for q in queries(response, index):
+            try:
+                seen_bounds = filter_window(q.get("filter"), field)
+            except ValueError:
+                seen_bounds = None
+            observed.append({"page": q.get("page"), "bounds": seen_bounds,
+                             "keys": sorted(q.keys()),
+                             "changed_keys": sorted(k for k in set(q) | set(query)
+                                                    if q.get(k) != query.get(k))})
+            if same_query(q, query, field, bounds, page_no):
+                return True
+        return False
+    try:
+        with page.expect_response(matches, timeout=30000) as pending:
+            locator.click()
+        response = pending.value
+    except Exception:
+        print(f"SAYFALAMA: {index} hedef={page_no}, gozlenen={observed[-6:]}", flush=True)
+        raise
     if not response.ok:
         raise RuntimeError(f"Sayfa {page_no} HTTP {response.status}")
     results = [r for r in response.json()["results"] if r.get("indexUid") == index]
@@ -95,8 +126,14 @@ def read_page(page, index, field, query, bounds, page_no):
 def pilot(page, index, path, field, year, month):
     query, result, bounds = diagnose(page, index, path, field, year, month)
     window = Window(index, field, year, month, bounds, result)
+    if window.pages > 1:
+        wait_visible_result(page, result)
     for page_no in range(2, window.pages + 1):
-        window.add(read_page(page, index, field, query, bounds, page_no))
+        result = read_page(page, index, field, query, bounds, page_no)
+        window.add(result)
+        print(f"SAYFA_OK: {index} {year}-{month:02d} {page_no}/{window.pages}", flush=True)
+        if page_no < window.pages:
+            wait_visible_result(page, result)
     return window.finish()
 
 
