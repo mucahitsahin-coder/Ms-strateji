@@ -11,6 +11,7 @@ on:
           - IETT-RAPOR
           - ISKI-RAPOR
           - ISKI-SP-RAPOR
+          - SAYISTAY-RAPOR
         default: IBB-GUNDEM
   schedule:
     - cron: '47 1,9,17 * * *' # IETT: 04:47, 12:47, 20:47 Istanbul

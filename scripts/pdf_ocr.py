@@ -31,7 +31,7 @@ HEADERS = {
 
 LIMIT = int(os.getenv("OCR_PAGE_LIMIT", "3"))
 SOURCE = os.getenv("OCR_SOURCE", "ALL")
-if SOURCE not in ("ALL", "IBB-GUNDEM", "IETT-RAPOR", "ISKI-RAPOR", "ISKI-SP-RAPOR"):
+if SOURCE not in ("ALL", "IBB-GUNDEM", "IETT-RAPOR", "ISKI-RAPOR", "ISKI-SP-RAPOR", "SAYISTAY-RAPOR"):
     raise SystemExit("OCR kaynagi gecersiz")
 
 if not 1 <= LIMIT <= 100:
