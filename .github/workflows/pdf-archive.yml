@@ -9,9 +9,11 @@ on:
         options:
           - IBB-GUNDEM
           - IETT-RAPOR
+          - ISKI-RAPOR
         default: IBB-GUNDEM
   schedule:
     - cron: '47 1,9,17 * * *' # IETT: 04:47, 12:47, 20:47 Istanbul
+    - cron: '27 3 * * *' # ISKI: 06:27 Istanbul
 
 permissions:
   contents: read
@@ -53,8 +55,8 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           PYTHONUNBUFFERED: "1"
-          PDF_SOURCE: ${{ github.event_name == 'schedule' && 'IETT-RAPOR' || inputs.source }}
-          PDF_LIMIT: ${{ (github.event_name == 'schedule' || inputs.source == 'IETT-RAPOR') && '4' || '2' }}
+          PDF_SOURCE: ${{ github.event_name == 'schedule' && (github.event.schedule == '27 3 * * *' && 'ISKI-RAPOR' || 'IETT-RAPOR') || inputs.source }}
+          PDF_LIMIT: ${{ (github.event_name == 'schedule' && github.event.schedule != '27 3 * * *' || inputs.source == 'IETT-RAPOR') && '4' || '2' }}
 
         run: |
           python scripts/pdf_archive.py
