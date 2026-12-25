@@ -3,6 +3,11 @@ name: MS STRATEJI IBB Tarih Filtre Teshis
 
 on:
   workflow_dispatch:
+    inputs:
+      arsiv_pilot:
+        description: 'Asama 52/A (salt okunur pilot)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,3 +37,15 @@ jobs:
 
       - name: İBB tarih filtrelerini doğrula
         run: python scripts/ibb_tarih_filtre.py
+
+      - name: Arşiv pilotu (52/A)
+        if: inputs.arsiv_pilot
+        run: python -m scripts.ibb_arsiv_pilot
+
+      - name: Pilot raporu
+        if: ${{ always() && inputs.arsiv_pilot }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: asama-52a-pilot-raporu
+          path: pilot-rapor/envanter.csv
+          retention-days: 7
