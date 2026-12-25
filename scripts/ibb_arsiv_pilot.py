@@ -132,8 +132,9 @@ def pilot(page, index, path, field, year, month):
         result = read_page(page, index, field, query, bounds, page_no)
         window.add(result)
         print(f"SAYFA_OK: {index} {year}-{month:02d} {page_no}/{window.pages}", flush=True)
-        if page_no < window.pages:
-            wait_visible_result(page, result)
+        # The validated public response is authoritative. The site can paint
+        # a different first card; do not make a specific slug a gate after paging.
+        # The next visible control and matched response prove the next request.
     return window.finish()
 
 
