@@ -3,12 +3,12 @@ import argparse
 import csv
 import json
 import re
-import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright, expect
 from scripts.ibb_tarih_filtre import (
-    InitialSearchTransientError, SOURCES, diagnose, filter_window, midnight_ms, month_window, queries, validate_result,
+    SOURCES, diagnose, filter_window, midnight_ms, month_window, validate_result,
+    run_with_retry, wait_search_response,
 )
 
 WINDOWS = ((2019, 6), (2026, 6))
@@ -96,29 +96,10 @@ def read_page(page, index, field, query, bounds, page_no):
         has_text=re.compile(rf"^\s*{page_no}\s*$")
     )
     expect(locator).to_have_count(1, timeout=15000)
-    observed = []
-    def matches(response):
-        for q in queries(response, index):
-            try:
-                seen_bounds = filter_window(q.get("filter"), field)
-            except ValueError:
-                seen_bounds = None
-            observed.append({"page": q.get("page"), "bounds": seen_bounds,
-                             "keys": sorted(q.keys()),
-                             "changed_keys": sorted(k for k in set(q) | set(query)
-                                                    if q.get(k) != query.get(k))})
-            if same_query(q, query, field, bounds, page_no):
-                return True
-        return False
-    try:
-        with page.expect_response(matches, timeout=30000) as pending:
-            locator.click()
-        response = pending.value
-    except Exception:
-        print(f"SAYFALAMA: {index} hedef={page_no}, gozlenen={observed[-6:]}", flush=True)
-        raise
-    if not response.ok:
-        raise RuntimeError(f"Sayfa {page_no} HTTP {response.status}")
+    response = wait_search_response(
+        page, index, lambda q: same_query(q, query, field, bounds, page_no),
+        locator.click, f"Sayfa {page_no}",
+    )
     results = [r for r in response.json()["results"] if r.get("indexUid") == index]
     if len(results) != 1:
         raise ValueError("Beklenen tek kaynak yaniti alinamadi")
@@ -152,20 +133,8 @@ def pilot(page, index, path, field, year, month):
 
 
 def run_window(browser, index, path, field, year, month):
-    """At most two attempts; retry only a typed initial connection failure."""
-    for attempt in (1, 2):
-        context = browser.new_context(locale="tr-TR", timezone_id="Europe/Istanbul")
-        try:
-            page = context.new_page()
-            print(f"PILOT_DENEME: {index} {year}-{month:02d} {attempt}/2", flush=True)
-            return pilot(page, index, path, field, year, month)
-        except InitialSearchTransientError:
-            if attempt == 2:
-                raise
-        finally:
-            context.close()
-        print(f"PILOT_YENIDEN_DENEME: {index} {year}-{month:02d} (yeni tarayıcı bağlamı)", flush=True)
-        time.sleep(2)
+    """Restart the entire window on a verified transient read failure."""
+    return run_with_retry(browser, pilot, index, path, field, year, month)
 
 
 def main(argv=None):
