@@ -88,19 +88,6 @@ class Window:
         }
 
 
-def wait_visible_result(page, result):
-    # Network response can arrive before the search component has painted the new page.
-    # Confirm a public detail link from that response is actually visible.
-    if not result["hits"]:
-        return
-    slug = result["hits"][0].get("slug")
-    if not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", slug):
-        raise ValueError("Sonuc baglantisi dogrulanamadi")
-    page.locator(f'a[href$="/{slug}"]:visible, a[href$="/{slug}/"]:visible').first.wait_for(
-        timeout=15000
-    )
-
-
 def page_button(page, page_no):
     return page.locator("a:visible, button:visible").filter(
         has_text=re.compile(rf"^\s*{page_no}\s*$")
@@ -134,8 +121,13 @@ def navigate_page(page, index, field, query, bounds, page_no, window):
                 window.total,window.pages,window.per_page):
             raise ValueError("Ileri sayfalama toplami degisti")
         validate_result(result,index,field,bounds,reachable)
-        wait_visible_result(page,result)
         current = reachable
+        # The captured response already verifies source, filter, page and counts.
+        # A detail href is presentation-only; it can be absent when a UI result
+        # is rendered differently. For further clicks explicitly wait for the
+        # next numbered control rather than for a document link.
+        if current < page_no:
+            expect(page_button(page, current + 1)).to_have_count(1, timeout=15000)
     return result
 
 
@@ -157,7 +149,6 @@ def pilot(page, index, path, field, year, month, *, collect=False, target=None, 
                 != (window.total,window.pages,window.per_page) or
                 {str(h["id"]):h[field] for h in fresh_result["hits"]} != first_ids):
                 raise ValueError("Sayfalar arasinda ilk sayfa veya filtre degisti")
-            wait_visible_result(next_page, fresh_result)
             result = navigate_page(next_page,index,field,fresh_q,bounds,page_no,window)
             window.add(result)
             print(f"SAYFA_OK: {index} {year}-{month:02d} {page_no}/{window.pages}", flush=True)
