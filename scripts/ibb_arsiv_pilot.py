@@ -37,6 +37,9 @@ def same_query(q, original, field, bounds, page_no):
 
 class WindowCapacityError(ValueError):
     """Too many pages for a verified public UI window."""
+    def __init__(self,message,total=None,bounds=None):
+        super().__init__(message)
+        self.total,self.bounds=total,bounds
 
 
 class Window:
@@ -52,7 +55,7 @@ class Window:
         self.ids = {}
         self.records = {}
         if self.total >= CAP or self.pages > max_pages:
-            raise WindowCapacityError("Kapasite siniri: alt pencere ile kontrol gerekli")
+            raise WindowCapacityError("Kapasite siniri: alt pencere ile kontrol gerekli", self.total, self.bounds)
         self.add(first_result)
 
     def add(self, result):
@@ -131,8 +134,9 @@ def navigate_page(page, index, field, query, bounds, page_no, window):
     return result
 
 
-def pilot(page, index, path, field, year, month, *, collect=False, target=None, max_pages=49):
+def pilot(page, index, path, field, year, month, *, collect=False, target=None, max_pages=49, ui_dates=None):
     options = {"target": target} if target else {}
+    if ui_dates: options["ui_dates"] = ui_dates
     query, result, bounds = diagnose(page, index, path, field, year, month, **options)
     window = Window(index, field, year, month, bounds, result, target=target, max_pages=max_pages)
     first_ids = dict(window.ids)
