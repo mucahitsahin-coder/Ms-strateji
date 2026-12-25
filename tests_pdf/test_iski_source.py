@@ -34,3 +34,17 @@ class IskiSourceTest(unittest.TestCase):
             self.assertTrue(db.call_args_list)
             for call in db.call_args_list:
                 self.assertEqual(call.kwargs["params"]["source_code"], "eq.ISKI-RAPOR")
+
+
+    def test_public_strategy_portal(self):
+        for url in (
+            "https://www.sp.gov.tr/wp-content/uploads/2026/10/GrUqOstratejik_plan_2026_2030.pdf",
+            "https://www.sp.gov.tr/wp-content/uploads/2026/11/iski_26_pp.pdf",
+            "https://www.sp.gov.tr/wp-content/uploads/2026/11/iski_frr_25.pdf",
+        ):
+            self.assertEqual(archive.approved_url(url, "ISKI-SP-RAPOR"), url)
+        for url in ("https://www.sp.gov.tr/wp-content/uploads/2026/11/other.pdf",
+                    "https://www.sp.gov.tr.evil.example/wp-content/uploads/2026/11/iski_26_pp.pdf",
+                    "https://www.sp.gov.tr/wp-content/uploads/2026/11/iski_26_pp.pdf?x=1"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                archive.approved_url(url, "ISKI-SP-RAPOR")
