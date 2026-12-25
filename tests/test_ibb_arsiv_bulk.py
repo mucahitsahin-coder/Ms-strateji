@@ -3,7 +3,7 @@ from datetime import date
 from importlib import import_module
 from urllib.error import HTTPError
 from unittest.mock import Mock
-from scripts.ibb_arsiv_bulk import Api, ApiFailure, CapacityLimit, DB_SOFT_LIMIT, PROJECT_URL, chunks, process, scan_month, select_windows
+from scripts.ibb_arsiv_bulk import Api, ApiFailure, CapacityLimit, DB_SOFT_LIMIT, PROJECT_URL, chunks, process, scan_month, select_windows, prepare_month, MonthPreparationError
 from scripts.ibb_arsiv_pilot import WindowCapacityError
 from scripts.ibb_tarih_filtre import SearchTransientError, ui_date_bounds
 
@@ -50,6 +50,26 @@ class BulkTest(unittest.TestCase):
             pilot.side_effect=incomplete
             with self.assertRaisesRegex(ValueError,"ust toplamla"):
                 scan_month(None,"meclis-karar",2026,11,run=run)
+    def test_payload_reports_colliding_urls_and_missing_text(self):
+        from scripts.ibb_tarih_filtre import midnight_ms
+        sample=dict(id=1,slug="ornek",tarih=midnight_ms(date(2026,11,12)),
+                    ozet="Örnek",detay="<p>"+"Karar metni "*10+"</p>")
+        valid,issues=prepare_month("meclis-karar",[
+            sample,dict(sample,id=2),dict(sample,id=3,slug="eksik",detay=None)
+        ],2026,11)
+        self.assertEqual(len(valid),2)
+        self.assertEqual({(i["id"],i["code"]) for i in issues},
+                         {("1","YINELENEN_URL"),("2","YINELENEN_URL"),("3","METIN_EKSIK")})
+    def test_preparation_failure_persists_source_count_without_writing(self):
+        api=Mock()
+        api.patch.side_effect=lambda row,**kw:dict(row,**kw)
+        exc=MonthPreparationError(173,[],[{"id":"1","code":"YINELENEN_URL"}])
+        with self.assertRaises(RuntimeError):
+            process(api,None,self.row(),scan=Mock(side_effect=exc))
+        api.save.assert_not_called()
+        self.assertEqual(api.patch.call_args.kwargs["total_records"],173)
+        self.assertEqual(api.patch.call_args.kwargs["status"],"review")
+        self.assertEqual(api.patch.call_args.kwargs["last_error"],"PAYLOAD_KONTROL")
     def test_completed_only_after_save(self):
         api=Mock()
         api.patch.side_effect=lambda row,**kw:dict(row,**kw)
