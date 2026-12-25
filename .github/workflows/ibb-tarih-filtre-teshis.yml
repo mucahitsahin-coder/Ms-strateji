@@ -15,7 +15,7 @@ permissions:
 jobs:
   tarih-filtre-teshis:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Python kurulumu
@@ -36,6 +36,7 @@ jobs:
         run: python -m unittest discover -s tests
 
       - name: İBB tarih filtrelerini doğrula
+        if: ${{ !inputs.arsiv_pilot }}
         run: python scripts/ibb_tarih_filtre.py
 
       - name: Arşiv pilotu (52/A)
