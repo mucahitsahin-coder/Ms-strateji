@@ -20,12 +20,13 @@ on:
         type: boolean
         default: false
       aktarim_modu:
-        description: 'pilot: iki test penceresi; next: siradaki aylar; diagnose: Kasim karar kontrolu (yazmadan)'
+        description: 'pilot: iki test penceresi; next: siradaki aylar; diagnose: yazmadan kontrol; repair: Kasim kararlarini kontrollu aktar'
         type: choice
         options:
           - pilot
           - next
           - diagnose
+          - repair
         default: pilot
 
 concurrency:
