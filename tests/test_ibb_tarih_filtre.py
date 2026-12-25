@@ -88,3 +88,17 @@ class DateFilterTest(unittest.TestCase):
         self.result["totalPages"] = 2
         with self.assertRaises(ValueError):
             self.validate()
+
+
+class ExactDateTests(unittest.TestCase):
+    def test_utc_bounds_and_extra_filter_rejected(self):
+        from datetime import date
+        from scripts.ibb_tarih_filtre import exact_ui_query,ui_date_bounds
+        start=end=date(2026,11,12)
+        lo,hi=ui_date_bounds(start,end)
+        self.assertEqual(hi-lo,1)
+        query=dict(indexUid="meclis-karar",page=1,q="",sort=["tarih:desc"],
+                   filter=f"tarih >= {lo} AND tarih < {hi}")
+        self.assertTrue(exact_ui_query(query,"meclis-karar","tarih",start,end))
+        self.assertFalse(exact_ui_query(dict(query,filter=query["filter"]+" AND id > 0"),"meclis-karar","tarih",start,end))
+        self.assertFalse(exact_ui_query(dict(query,filter=f"tarih >= {lo-1} AND tarih < {hi}"),"meclis-karar","tarih",start,end))
