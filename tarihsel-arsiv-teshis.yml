@@ -1,0 +1,174 @@
+
+name: MS STRATEJI Tarihsel Arsiv Teshis
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  teshis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Python kurulumu
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Tarayici kurulumu
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: IBB sayfalama teshisi
+        run: |
+          python - <<'PY'
+          import json
+          from playwright.sync_api import sync_playwright
+
+          SOURCES = {
+              "IBB-KARAR":
+                  "https://www.ibb.istanbul/ibb/buyuksehir-belediye-meclisi/meclis-kararlari-ve-karar-ozetleri/",
+              "IBB-GUNDEM":
+                  "https://www.ibb.istanbul/ibb/buyuksehir-belediye-meclisi/meclis-gundemi-ve-komisyon-raporlari/"
+          }
+
+          def links(page, base):
+              return page.locator("a[href]").evaluate_all(
+                  """(items, base) => [...new Set(
+                    items.map(a => a.href)
+                    .filter(h => h.startsWith(base)
+                      && h.length > base.length)
+                  )]""",
+                  base
+              )
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+
+              for source, url in SOURCES.items():
+                  print("\n" + "=" * 60)
+                  print("KAYNAK:", source)
+
+                  page = browser.new_page()
+
+                  def request_log(request):
+                      if (
+                          "search.ibb.istanbul/" in request.url
+                          and request.method == "POST"
+                      ):
+                          print("ARAMA API:", request.url)
+                          print("ISTEK:", request.post_data)
+
+                  page.on("request", request_log)
+
+                  try:
+                      response = page.goto(
+                          url,
+                          wait_until="domcontentloaded",
+                          timeout=60000
+                      )
+
+                      print("HTTP:", response.status)
+
+                      page.get_by_text(
+                          "DETAY", exact=True
+                      ).first.wait_for(timeout=30000)
+
+                      first = links(page, url)
+
+                      print("SAYFA 1 BELGE:", len(first))
+                      print("ILK BELGELER:", first[:3])
+
+                      controls = page.locator(
+                          "button, a, input"
+                      ).evaluate_all(
+                          """items => items.map(e => ({
+                            tag: e.tagName,
+                            text: (e.innerText || '').trim(),
+                            placeholder:
+                              e.getAttribute('placeholder'),
+                            aria: e.getAttribute('aria-label')
+                          })).filter(x =>
+                            /^\\d+$/.test(x.text)
+                            || x.placeholder
+                            || x.aria
+                          )"""
+                      )
+
+                      print(
+                          "KONTROLLER:",
+                          json.dumps(
+                              controls,
+                              ensure_ascii=False
+                          )
+                      )
+
+                      second_button = page.locator(
+                          "a, button"
+                      ).filter(
+                          has_text=__import__("re").compile(
+                              r"^\s*2\s*$"
+                          )
+                      )
+
+                      if second_button.count() == 1:
+                          second_button.first.click()
+
+                          try:
+                              page.wait_for_function(
+                                  """arg => {
+                                    const now = [...new Set(
+                                      [...document.querySelectorAll(
+                                        'a[href]'
+                                      )].map(a => a.href)
+                                      .filter(h =>
+                                        h.startsWith(arg.base)
+                                        && h.length > arg.base.length
+                                      )
+                                    )];
+                                    return now.length > 0
+                                      && now.some(h =>
+                                        !arg.first.includes(h)
+                                      );
+                                  }""",
+                                  arg={
+                                      "base": url,
+                                      "first": first
+                                  },
+                                  timeout=20000
+                              )
+                          except Exception:
+                              print("SAYFA DEGISIMI DOGRULANAMADI")
+
+                          second = links(page, url)
+
+                          new_links = sorted(
+                              set(second) - set(first)
+                          )
+
+                          print("SAYFA 2 BELGE:", len(second))
+                          print("YENI BELGE:", len(new_links))
+                          print("YENI LINKLER:", new_links[:5])
+
+                          if new_links:
+                              print("SAYFALAMA: BASARILI")
+                          else:
+                              print("SAYFALAMA: DOGRULANAMADI")
+                      else:
+                          print(
+                              "SAYFA 2 BUTON SAYISI:",
+                              second_button.count()
+                          )
+
+                  except Exception as e:
+                      print("TESHIS HATASI:", str(e))
+
+                  finally:
+                      page.close()
+
+              browser.close()
+          PY
