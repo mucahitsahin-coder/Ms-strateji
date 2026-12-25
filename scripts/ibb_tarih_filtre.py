@@ -1,10 +1,11 @@
 """Verify the public IBB date-filter UI without replaying network requests."""
 import calendar
+import json
 import re
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, expect, sync_playwright
 
 BASE = "https://www.ibb.istanbul/ibb/buyuksehir-belediye-meclisi/"
 SEARCH = "https://search.ibb.istanbul/multi-search"
@@ -98,22 +99,133 @@ def validate_result(result, index, field, bounds, expected_page=1):
     return hits
 
 
-def queries(response, index):
-    if response.url != SEARCH or response.request.method != "POST":
+def is_search_request(request):
+    return request.url == SEARCH and request.method == "POST"
+
+
+def request_queries(request, index):
+    if not is_search_request(request):
         return []
     try:
-        payload = response.request.post_data_json
+        payload = request.post_data_json
         return [q for q in payload["queries"] if isinstance(q, dict) and q.get("indexUid") == index]
-    except (TypeError, KeyError, ValueError):
+    except (TypeError, KeyError, ValueError, AttributeError):
         return []
+
+
+def queries(response, index):
+    return request_queries(response.request, index) if response.url == SEARCH else []
+
+
+class InitialSearchTransientError(RuntimeError):
+    """A retryable failure of the initial public-page search, before filtering."""
+
+
+class InitialSearchTrace:
+    """Only phase counters and HTTP status codes; never headers, bodies or URLs."""
+    def __init__(self, index, field):
+        self.index, self.field = index, field
+        self.requests = self.sorted_requests = self.expected_sort_requests = 0
+        self.responses = self.sorted_responses = self.expected_sort_responses = 0
+        self.failures = self.sorted_failures = 0
+        self.statuses = {}
+
+    def on_request(self, request):
+        if not is_search_request(request):
+            return
+        self.requests += 1
+        qs = request_queries(request, self.index)
+        self.sorted_requests += int(any(q.get("sort") for q in qs))
+        self.expected_sort_requests += int(any(q.get("sort") == [f"{self.field}:desc"] for q in qs))
+
+    def on_response(self, response):
+        if response.url != SEARCH or not is_search_request(response.request):
+            return
+        self.responses += 1
+        qs = queries(response, self.index)
+        self.sorted_responses += int(any(q.get("sort") for q in qs))
+        self.expected_sort_responses += int(any(q.get("sort") == [f"{self.field}:desc"] for q in qs))
+        status = str(response.status)
+        self.statuses[status] = self.statuses.get(status, 0) + 1
+
+    def on_failed(self, request):
+        if not is_search_request(request):
+            return
+        self.failures += 1
+        self.sorted_failures += int(any(q.get("sort") for q in request_queries(request, self.index)))
+
+    def outcome(self):
+        if self.sorted_responses:
+            return "MATCHED_RESPONSE"
+        if self.sorted_failures:
+            return "MATCHED_TRANSPORT_FAILURE"
+        if self.sorted_requests:
+            return "MATCHED_REQUEST_NO_RESPONSE"
+        if self.responses:
+            return "UNMATCHED_RESPONSE"
+        if self.requests:
+            return "UNMATCHED_REQUEST_NO_RESPONSE"
+        return "NO_SEARCH_REQUEST"
+
+    def report(self, year, month, phase, result):
+        counts = {
+            "requests": self.requests, "sorted_requests": self.sorted_requests,
+            "expected_sort_requests": self.expected_sort_requests,
+            "responses": self.responses, "sorted_responses": self.sorted_responses,
+            "expected_sort_responses": self.expected_sort_responses,
+            "request_failures": self.failures, "sorted_failures": self.sorted_failures,
+            "http_status_counts": self.statuses, "outcome": self.outcome(),
+        }
+        print(f"ILK_ARAMA: {self.index} {year}-{month:02d} phase={phase} result={result} "
+              f"{json.dumps(counts, sort_keys=True)}", flush=True)
+
+
+def initial_search(page, index, path, field, year, month):
+    trace = InitialSearchTrace(index, field)
+    listeners = (("request", trace.on_request), ("response", trace.on_response),
+                 ("requestfailed", trace.on_failed))
+    for event, callback in listeners:
+        page.on(event, callback)
+    phase, result = "navigation", "ERROR"
+    try:
+        with page.expect_response(lambda r: any(q.get("sort") for q in queries(r, index)), timeout=60000) as initial:
+            page.goto(BASE + path, wait_until="domcontentloaded", timeout=90000)
+            phase = "initial_response"
+        response = initial.value
+        if not response.ok:
+            result = f"HTTP_{response.status}"
+            if response.status in (408, 429, 500, 502, 503, 504):
+                raise InitialSearchTransientError(f"İlk arama HTTP {response.status}")
+            raise RuntimeError(f"İlk arama HTTP {response.status}")
+        result = "OK"
+    except PlaywrightTimeout as exc:
+        result = "TIMEOUT"
+        outcome = trace.outcome()
+        if outcome == "UNMATCHED_RESPONSE":
+            # A response arrived, but did not identify the required sorted source.
+            # Retrying blindly could conceal a changed search contract.
+            raise RuntimeError(f"İlk arama eşleşmedi: {outcome}") from exc
+        raise InitialSearchTransientError(f"İlk arama zaman aşımı: {phase}, {outcome}") from exc
+    except PlaywrightError as exc:
+        # Retry only a clearly identified navigation transport error; never log the raw URL.
+        failure = re.search(r"net::(ERR_[A-Z_]+)", str(exc))
+        if failure and failure[1] in {
+            "ERR_CONNECTION_RESET", "ERR_CONNECTION_CLOSED", "ERR_CONNECTION_TIMED_OUT",
+            "ERR_TIMED_OUT", "ERR_NAME_NOT_RESOLVED", "ERR_NETWORK_CHANGED",
+            "ERR_INTERNET_DISCONNECTED", "ERR_CONNECTION_REFUSED",
+        }:
+            result = failure[1]
+            raise InitialSearchTransientError(f"İlk arama bağlantı hatası: {failure[1]}") from exc
+        raise
+    finally:
+        for event, callback in listeners:
+            page.remove_listener(event, callback)
+        trace.report(year, month, phase, result)
 
 
 def diagnose(page, index, path, field, year, month):
     first, after = month_window(year, month)
-    with page.expect_response(lambda r: any(q.get("sort") for q in queries(r, index)), timeout=60000) as initial:
-        page.goto(BASE + path, wait_until="domcontentloaded", timeout=90000)
-    if not initial.value.ok:
-        raise RuntimeError(f"İlk arama HTTP {initial.value.status}")
+    initial_search(page, index, path, field, year, month)
     page.get_by_text("DETAY", exact=True).first.wait_for(timeout=30000)
     panel = page.get_by_role("button", name="Filtreleri Göster", exact=True)
     if panel.is_visible():

@@ -1,8 +1,11 @@
 import unittest
 from datetime import date
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
-from scripts.ibb_arsiv_pilot import Window, same_query
-from scripts.ibb_tarih_filtre import midnight_ms
+from scripts.ibb_arsiv_pilot import Window, same_query, run_window
+from scripts.ibb_tarih_filtre import (midnight_ms, SEARCH, InitialSearchTrace, InitialSearchTransientError, initial_search)
 
 class PilotTests(unittest.TestCase):
     def setUp(self):
@@ -47,3 +50,88 @@ class PilotTests(unittest.TestCase):
     def test_outside_filter(self):
         with self.assertRaises(ValueError):
             self.window().add(self.result(2,[(3,self.bounds[1])]))
+
+
+class ConnectionRetryTests(unittest.TestCase):
+    def request(self, index="meclis-gundem", sort=None):
+        return SimpleNamespace(url=SEARCH, method="POST", post_data_json={
+            "queries": [{"indexUid": index, "sort": sort or ["baslama:desc"]}]
+        })
+
+    def test_trace_distinguishes_transport_and_predicate(self):
+        trace = InitialSearchTrace("meclis-gundem", "baslama")
+        self.assertEqual(trace.outcome(), "NO_SEARCH_REQUEST")
+        request = self.request()
+        trace.on_request(request)
+        self.assertEqual(trace.outcome(), "MATCHED_REQUEST_NO_RESPONSE")
+        trace.on_failed(request)
+        self.assertEqual(trace.outcome(), "MATCHED_TRANSPORT_FAILURE")
+        trace.on_response(SimpleNamespace(url=SEARCH, request=request, status=503))
+        self.assertEqual(trace.outcome(), "MATCHED_RESPONSE")
+        self.assertEqual(trace.statuses, {"503": 1})
+        self.assertEqual(trace.expected_sort_requests, 1)
+
+    def test_trace_wrong_source_is_distinct(self):
+        trace = InitialSearchTrace("meclis-gundem", "baslama")
+        request = self.request(index="meclis-karar")
+        trace.on_request(request)
+        trace.on_response(SimpleNamespace(url=SEARCH, request=request, status=200))
+        self.assertEqual(trace.outcome(), "UNMATCHED_RESPONSE")
+        self.assertEqual(trace.sorted_requests, 0)
+
+    def test_timeout_after_no_search_request_is_retryable(self):
+        page = MagicMock()
+        page.goto.side_effect = PlaywrightTimeout("navigation")
+        with self.assertRaises(InitialSearchTransientError):
+            initial_search(page, "meclis-gundem", "", "baslama", 2019, 6)
+        self.assertEqual(page.remove_listener.call_count, 3)
+
+    def test_unmatched_response_does_not_retry(self):
+        page = MagicMock()
+        listeners = {}
+        page.on.side_effect = lambda event, callback: listeners.update({event: callback})
+        request = self.request(index="meclis-karar")
+        def go(*args, **kwargs):
+            listeners["request"](request)
+            listeners["response"](SimpleNamespace(url=SEARCH, request=request, status=200))
+            raise PlaywrightTimeout("waiting")
+        page.goto.side_effect = go
+        with self.assertRaises(RuntimeError) as caught:
+            initial_search(page, "meclis-gundem", "", "baslama", 2019, 6)
+        self.assertNotIsInstance(caught.exception, InitialSearchTransientError)
+
+    def test_retry_once_in_fresh_context(self):
+        browser = MagicMock()
+        a, b = MagicMock(), MagicMock()
+        browser.new_context.side_effect = [a, b]
+        with patch("scripts.ibb_arsiv_pilot.pilot", side_effect=[
+            InitialSearchTransientError("timeout"), {"durum": "TAMAMLANDI"},
+        ]) as attempt, patch("scripts.ibb_arsiv_pilot.time.sleep"):
+            row = run_window(browser, "meclis-gundem", "", "baslama", 2019, 6)
+        self.assertEqual(row["durum"], "TAMAMLANDI")
+        self.assertIs(attempt.call_args_list[0].args[0], a.new_page.return_value)
+        self.assertIs(attempt.call_args_list[1].args[0], b.new_page.return_value)
+        a.close.assert_called_once()
+        b.close.assert_called_once()
+
+    def test_retry_is_bounded_and_validation_not_retried(self):
+        browser = MagicMock()
+        with patch("scripts.ibb_arsiv_pilot.pilot", side_effect=InitialSearchTransientError("timeout")) as attempt, patch("scripts.ibb_arsiv_pilot.time.sleep"):
+            with self.assertRaises(InitialSearchTransientError):
+                run_window(browser, "meclis-gundem", "", "baslama", 2019, 6)
+        self.assertEqual(attempt.call_count, 2)
+        with patch("scripts.ibb_arsiv_pilot.pilot", side_effect=ValueError("validation")) as attempt:
+            with self.assertRaises(ValueError):
+                run_window(browser, "meclis-gundem", "", "baslama", 2019, 6)
+        self.assertEqual(attempt.call_count, 1)
+
+    def test_retryable_and_nonretryable_http_status(self):
+        for status, should_retry in ((503, True), (408, True), (403, False)):
+            page = MagicMock()
+            page.expect_response.return_value.__enter__.return_value = SimpleNamespace(
+                value=SimpleNamespace(ok=False, status=status)
+            )
+            with self.assertRaises(RuntimeError) as caught:
+                initial_search(page, "meclis-gundem", "", "baslama", 2019, 6)
+            self.assertEqual(isinstance(caught.exception, InitialSearchTransientError), should_retry)
+            self.assertEqual(page.remove_listener.call_count, 3)

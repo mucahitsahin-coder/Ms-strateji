@@ -1,12 +1,14 @@
 """52/A: bounded read-only inventory using the verified public website UI."""
+import argparse
 import csv
 import json
 import re
+import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright, expect
 from scripts.ibb_tarih_filtre import (
-    SOURCES, diagnose, filter_window, midnight_ms, month_window, queries, validate_result,
+    InitialSearchTransientError, SOURCES, diagnose, filter_window, midnight_ms, month_window, queries, validate_result,
 )
 
 WINDOWS = ((2019, 6), (2026, 6))
@@ -149,26 +151,48 @@ def pilot(page, index, path, field, year, month):
     return window.finish()
 
 
-def main():
+def run_window(browser, index, path, field, year, month):
+    """At most two attempts; retry only a typed initial connection failure."""
+    for attempt in (1, 2):
+        context = browser.new_context(locale="tr-TR", timezone_id="Europe/Istanbul")
+        try:
+            page = context.new_page()
+            print(f"PILOT_DENEME: {index} {year}-{month:02d} {attempt}/2", flush=True)
+            return pilot(page, index, path, field, year, month)
+        except InitialSearchTransientError:
+            if attempt == 2:
+                raise
+        finally:
+            context.close()
+        print(f"PILOT_YENIDEN_DENEME: {index} {year}-{month:02d} (yeni tarayıcı bağlamı)", flush=True)
+        time.sleep(2)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", nargs=2, metavar=("KAYNAK", "YYYY-MM"),
+                        help="Yalnızca belirtilen pilot penceresini teşhis et")
+    args = parser.parse_args(argv)
+    cases = [(index, year, month) for index in SOURCES for year, month in WINDOWS]
+    if args.case:
+        cases = [c for c in cases if (c[0], f"{c[1]}-{c[2]:02d}") == tuple(args.case)]
+        if not cases:
+            parser.error("Geçersiz pilot penceresi")
     rows = []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
-        for index, (path, field) in SOURCES.items():
-            for year, month in WINDOWS:
-                context = browser.new_context(locale="tr-TR", timezone_id="Europe/Istanbul")
-                page = context.new_page()
-                try:
-                    row = pilot(page, index, path, field, year, month)
-                except Exception as exc:
-                    row = {"kaynak": SOURCE_CODES[index], "ay": f"{year}-{month:02d}",
-                           "arayuz_toplami": None, "sayfa": None, "benzersiz_belge": None,
-                           "hedef_ay": None, "tampon_dislanan": None,
-                           "durum": "KONTROL_GEREKIYOR",
-                           "hata": f"{type(exc).__name__}: {str(exc).splitlines()[0]}"}
-                finally:
-                    context.close()
-                rows.append(row)
-                print("PILOT:", json.dumps(row, ensure_ascii=False), flush=True)
+        for index, year, month in cases:
+            path, field = SOURCES[index]
+            try:
+                row = run_window(browser, index, path, field, year, month)
+            except Exception as exc:
+                row = {"kaynak": SOURCE_CODES[index], "ay": f"{year}-{month:02d}",
+                       "arayuz_toplami": None, "sayfa": None, "benzersiz_belge": None,
+                       "hedef_ay": None, "tampon_dislanan": None,
+                       "durum": "KONTROL_GEREKIYOR",
+                       "hata": f"{type(exc).__name__}: {str(exc).splitlines()[0]}"}
+            rows.append(row)
+            print("PILOT:", json.dumps(row, ensure_ascii=False), flush=True)
         browser.close()
     OUTPUT.mkdir(exist_ok=True)
     with (OUTPUT / "envanter.csv").open("w", encoding="utf-8", newline="") as f:
