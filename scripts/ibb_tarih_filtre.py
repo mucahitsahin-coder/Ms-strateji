@@ -168,6 +168,7 @@ def diagnose(page, index, path, field, year, month):
           f"ilk sayfada aya ait={in_month}; sınırlar={bounds}")
     if result["totalHits"] >= 1000:
         print("::warning::1000 kayıt sınırı: tam tarama için pencere bölünmeli")
+    return query, result, bounds
 
 
 def main():
