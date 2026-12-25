@@ -1,0 +1,46 @@
+name: MS STRATEJI Gorsel Dogrulama Merkezi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-strateji-gorsel-dogrulama
+  cancel-in-progress: false
+
+jobs:
+  gorsel-dogrulama:
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 15
+
+    steps:
+
+      - name: Projeyi getir
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Python kur
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: PDF araclarini kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils
+          python -m pip install requests
+
+      - name: DEN-001 Gorsel Dogrulama
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PYTHONUNBUFFERED: "1"
+
+        run: |
+          python scripts/gorsel_dogrulama.py
