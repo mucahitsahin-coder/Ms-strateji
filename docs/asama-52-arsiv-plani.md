@@ -107,3 +107,17 @@ aralığın gösterdiği toplamla birebir eşleşmedikçe yazım yapılmaz. Tari
 seçicisinin tek gün veya farklı saatlerdeki kayıtları eksik döndürdüğü
 durumlarda bu mutabakat zorunludur. Kapasite ve doğrulama hatası incelemede
 kalır; dört kuyruk denemesinden sonra otomatik yeniden deneme olmaz.
+
+### Belge bazlı kontrollü ayırma (26 Aralık 2026)
+Salt okunur teşhis #20: Kasım 2026 kararlarının 173 kaynak kaydı mutabık;
+172 payload hazırlandı, 31858 kaynak kimliğinin bağlantı/slug doğrulaması
+başarısız oldu. Eksik adres tahmin edilmez. Tam kaynak envanteri doğrulandıktan
+sonra benzersiz, sayısal kimliklerle izlenebilen hatalı kayıtlar ayrılır;
+URL çakışmasının her iki tarafı da ayrılır. İnceleme listesi eksiksiz
+saklanabiliyor ve kalan + ayrılan = kaynak toplamı ise kalanlar atomik
+gruplarla yazılır. Ay durumu `review` olarak kalır; doğrulanmış toplam ile
+kaydedilen sayı ayrı tutulur. Belirsiz kimlik veya yinelenen kayıt varsa
+kısmi aktarım yapılmaz. `repair` yalnız Kasım 2026 karar penceresini ve dört
+denemeden sonraki tek manuel yeniden çalıştırmayı seçer; zamanlanmış `next`
+modu inceleme durumundaki pencereye dokunmaz. Diğer pencerelerin taraması
+ayrı devam edebilir. Başarısız servis/kapasite kontrolünde aktarım durur.
