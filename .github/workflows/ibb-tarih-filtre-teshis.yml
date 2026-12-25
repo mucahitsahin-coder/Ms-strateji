@@ -81,6 +81,7 @@ jobs:
                               and response.status == 200
                           ):
                               data = response.json()
+                              print("::warning::",str(response.request.post_data_json)[:1100],list(data["results"][0]["hits"][0]))
 
                               for result in data.get(
                                   "results", []
@@ -154,7 +155,7 @@ jobs:
                           }))
                       """)
 
-                      dump(fields)
+                      print("::warning::",source, [f["html"][:400] for f in fields][:8])
 
                       print("\nTARIH VE FILTRE KONTROLLERI:")
 
@@ -183,7 +184,7 @@ jobs:
                           .slice(0, 40)
                       """)
 
-                      dump(controls)
+                      print("::warning::",str(controls)[:900])
 
                       print("\nTARIH SECICI ADAYLARI:")
 
@@ -234,16 +235,16 @@ jobs:
                                   }))
                               """)
 
-                              dump(calendar)
+                              print("::warning::",str(calendar)[:1700])
                               page.keyboard.press("Escape")
                               break
 
                       print("\nARAMA YANIT OZETLERI:")
-                      dump(captured)
+                      print("::warning::",captured[:5])
 
                   except Exception as exc:
                       print(
-                          "TESHIS HATASI:",
+                          "::error::TESHIS HATASI:",
                           str(exc)
                       )
 
