@@ -101,11 +101,15 @@ def wait_visible_result(page, result):
     )
 
 
-def read_page(page, index, field, query, bounds, page_no):
-    # Click the public pagination control; never replay the request/credentials.
-    locator = page.locator("a:visible, button:visible").filter(
+def page_button(page, page_no):
+    return page.locator("a:visible, button:visible").filter(
         has_text=re.compile(rf"^\s*{page_no}\s*$")
     )
+
+
+def read_page(page, index, field, query, bounds, page_no):
+    # Click the public pagination control; never replay the request/credentials.
+    locator = page_button(page, page_no)
     expect(locator).to_have_count(1, timeout=15000)
     response = wait_search_response(
         page, index, lambda q: same_query(q, query, field, bounds, page_no),
@@ -115,6 +119,24 @@ def read_page(page, index, field, query, bounds, page_no):
     if len(results) != 1:
         raise ValueError("Beklenen tek kaynak yaniti alinamadi")
     return results[0]
+
+
+def navigate_page(page, index, field, query, bounds, page_no, window):
+    """Reach a distant visible page by validated forward UI hops."""
+    current = 1
+    while current < page_no:
+        reachable = next((n for n in range(page_no,current,-1)
+                          if page_button(page,n).count()==1), None)
+        if reachable is None:
+            raise ValueError("Hedef sayfaya ilerleme kontrolu bulunamadi")
+        result = read_page(page,index,field,query,bounds,reachable)
+        if (result.get("totalHits"),result.get("totalPages"),result.get("hitsPerPage")) != (
+                window.total,window.pages,window.per_page):
+            raise ValueError("Ileri sayfalama toplami degisti")
+        validate_result(result,index,field,bounds,reachable)
+        wait_visible_result(page,result)
+        current = reachable
+    return result
 
 
 def pilot(page, index, path, field, year, month, *, collect=False, target=None, max_pages=49):
@@ -136,7 +158,7 @@ def pilot(page, index, path, field, year, month, *, collect=False, target=None, 
                 {str(h["id"]):h[field] for h in fresh_result["hits"]} != first_ids):
                 raise ValueError("Sayfalar arasinda ilk sayfa veya filtre degisti")
             wait_visible_result(next_page, fresh_result)
-            result = read_page(next_page,index,field,fresh_q,bounds,page_no)
+            result = navigate_page(next_page,index,field,fresh_q,bounds,page_no,window)
             window.add(result)
             print(f"SAYFA_OK: {index} {year}-{month:02d} {page_no}/{window.pages}", flush=True)
         finally:
