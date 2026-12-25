@@ -1,0 +1,135 @@
+
+name: MS STRATEJI Tarihsel Arsiv Teshis
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  teshis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Python kurulumu
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Tarayici kurulumu
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: IBB sayfalama teshisi
+        run: |
+          python - <<'PY'
+          import re
+          from playwright.sync_api import sync_playwright
+
+          base = "https://www.ibb.istanbul/ibb/buyuksehir-belediye-meclisi/"
+
+          sources = {
+              "IBB-KARAR": base + "meclis-kararlari-ve-karar-ozetleri/",
+              "IBB-GUNDEM": base + "meclis-gundemi-ve-komisyon-raporlari/"
+          }
+
+          def links(page, url):
+              return page.locator("a[href]").evaluate_all(
+                  """(items, base) => [...new Set(
+                    items.map(a => a.href)
+                    .filter(h => h.startsWith(base)
+                      && h.length > base.length)
+                  )]""", url
+              )
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+
+              for source, url in sources.items():
+                  print("\n" + "=" * 60)
+                  print("KAYNAK:", source)
+
+                  page = browser.new_page()
+
+                  def log_request(request):
+                      if (
+                          "search.ibb.istanbul/" in request.url
+                          and request.method == "POST"
+                      ):
+                          print("API:", request.url)
+                          print("ISTEK:", request.post_data)
+
+                  page.on("request", log_request)
+
+                  try:
+                      response = page.goto(
+                          url,
+                          wait_until="domcontentloaded",
+                          timeout=60000
+                      )
+
+                      print("HTTP:", response.status)
+
+                      page.get_by_text(
+                          "DETAY", exact=True
+                      ).first.wait_for(timeout=30000)
+
+                      first = links(page, url)
+
+                      print("SAYFA 1 BELGE:", len(first))
+                      print("ILK LINKLER:", first[:3])
+
+                      buttons = page.locator(
+                          "a, button"
+                      ).filter(
+                          has_text=re.compile(r"^\s*2\s*$")
+                      )
+
+                      print("SAYFA 2 BUTON:", buttons.count())
+
+                      if buttons.count() == 1:
+                          buttons.first.click()
+
+                          try:
+                              page.wait_for_function(
+                                  """arg => {
+                                    return [...document.querySelectorAll(
+                                      'a[href]'
+                                    )].some(a =>
+                                      a.href.startsWith(arg.base)
+                                      && a.href.length > arg.base.length
+                                      && !arg.first.includes(a.href)
+                                    );
+                                  }""",
+                                  arg={
+                                      "base": url,
+                                      "first": first
+                                  },
+                                  timeout=20000
+                              )
+                          except Exception:
+                              print("SAYFA DEGISIMI BEKLEME HATASI")
+
+                          second = links(page, url)
+                          new = sorted(set(second) - set(first))
+
+                          print("SAYFA 2 BELGE:", len(second))
+                          print("YENI BELGE:", len(new))
+                          print("YENI LINKLER:", new[:5])
+
+                          if new:
+                              print("SAYFALAMA BASARILI")
+                          else:
+                              print("SAYFALAMA DOGRULANAMADI")
+
+                  except Exception as e:
+                      print("TESHIS HATASI:", str(e))
+
+                  finally:
+                      page.close()
+
+              browser.close()
+          PY
