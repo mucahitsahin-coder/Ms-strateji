@@ -1,0 +1,167 @@
+
+name: MS STRATEJI IBB API Envanter
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  envanter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Python kurulumu
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Kutuphane kurulumu
+        run: pip install requests
+
+      - name: IBB API envanteri
+        run: |
+          python - <<'PY'
+          import requests
+          import json
+          import time
+
+          API = "https://search.ibb.istanbul/multi-search"
+
+          SOURCES = {
+              "IBB-KARAR": {
+                  "index": "meclis-karar",
+                  "date": "tarih"
+              },
+              "IBB-GUNDEM": {
+                  "index": "meclis-gundem",
+                  "date": "baslama"
+              }
+          }
+
+          session = requests.Session()
+
+          session.headers.update({
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "Origin": "https://www.ibb.istanbul",
+              "Referer": "https://www.ibb.istanbul/",
+              "User-Agent": "MS-STRATEJI-Archive/1.0"
+          })
+
+          def search(config, page=1, order="desc"):
+              payload = {
+                  "queries": [{
+                      "q": "",
+                      "indexUid": config["index"],
+                      "facets": [],
+                      "hitsPerPage": 20,
+                      "page": page,
+                      "sort": [
+                          config["date"] + ":" + order
+                      ]
+                  }]
+              }
+
+              response = session.post(
+                  API,
+                  json=payload,
+                  timeout=60
+              )
+
+              print("HTTP:", response.status_code)
+
+              response.raise_for_status()
+
+              result = response.json()
+
+              if not result.get("results"):
+                  raise RuntimeError("API sonuc listesi bos")
+
+              data = result["results"][0]
+
+              if "hits" not in data:
+                  raise RuntimeError(
+                      json.dumps(data, ensure_ascii=False)
+                  )
+
+              return data
+
+          errors = 0
+
+          for source, config in SOURCES.items():
+
+              print("\n" + "=" * 65)
+              print("KAYNAK:", source)
+              print("=" * 65)
+
+              try:
+                  first = search(config)
+
+                  print("TOPLAM BELGE:", first.get("totalHits"))
+                  print("TAHMINI TOPLAM:", first.get("estimatedTotalHits"))
+                  print("TOPLAM SAYFA:", first.get("totalPages"))
+                  print("SAYFA BASINA:", first.get("hitsPerPage"))
+                  print("API ALANLARI:", list(first.keys()))
+
+                  hits = first.get("hits", [])
+
+                  print("ILK SAYFA BELGE:", len(hits))
+
+                  if hits:
+                      print("BELGE ALANLARI:")
+                      print(list(hits[0].keys()))
+
+                      print("ORNEK BELGE:")
+                      print(
+                          json.dumps(
+                              hits[0],
+                              ensure_ascii=False,
+                              indent=2
+                          )[:12000]
+                      )
+
+                  time.sleep(2)
+
+                  second = search(config, page=2)
+
+                  print(
+                      "IKINCI SAYFA BELGE:",
+                      len(second.get("hits", []))
+                  )
+
+                  time.sleep(2)
+
+                  oldest = search(config, order="asc")
+
+                  old_hits = oldest.get("hits", [])
+
+                  print("EN ESKI BELGELER:")
+
+                  for hit in old_hits[:3]:
+                      print(
+                          json.dumps(
+                              hit,
+                              ensure_ascii=False,
+                              indent=2
+                          )[:6000]
+                      )
+
+                  print("ENVANTER BASARILI")
+
+              except Exception as e:
+                  errors += 1
+                  print("HATA:", type(e).__name__, str(e))
+
+              time.sleep(2)
+
+          print("\n" + "=" * 65)
+          print("TOPLAM KAYNAK:", len(SOURCES))
+          print("BASARILI:", len(SOURCES) - errors)
+          print("HATALI:", errors)
+
+          if errors:
+              raise SystemExit(1)
+          PY
