@@ -1,0 +1,69 @@
+name: MS STRATEJI Otomatik Belge Merkezi
+
+on:
+
+  workflow_dispatch:
+
+  schedule:
+    - cron: "17 5,17 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ms-strateji-otomatik-belge
+  cancel-in-progress: false
+
+jobs:
+
+  belge-merkezi:
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 30
+
+    steps:
+
+      - name: Projeyi getir
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Python hazirla
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: PDF ve OCR araclarini kur
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            poppler-utils \
+            tesseract-ocr \
+            tesseract-ocr-tur \
+            tesseract-ocr-eng
+
+      - name: Python kutuphanelerini kur
+        run: |
+          python -m pip install \
+            requests \
+            pypdf
+
+      - name: PDF indirme ve arsivleme
+        id: archive
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python scripts/pdf_archive.py
+
+      - name: Otomatik OCR okuma
+        if: ${{ !cancelled() && (steps.archive.outcome == 'success' || steps.archive.outcome == 'failure') }}
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          OMP_THREAD_LIMIT: "2"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python scripts/otomatik_ocr.py
