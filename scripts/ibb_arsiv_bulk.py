@@ -1,5 +1,6 @@
 """Controlled monthly archive writer. No model calls; no agenda PDF downloads."""
 import argparse
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 import json
 import os
@@ -123,7 +124,7 @@ def select_windows(rows, mode, limit, today):
             r["status"] in ("pending","retry") and r["attempts"]<MAX_ATTEMPTS][:limit]
 
 
-def scan_month(browser,index,year,month, *, run=run_with_retry):
+def collect_month(browser,index,year,month, *, run=run_with_retry):
     path, field = SOURCES[index]
     first, after = month_window(year,month)
     details, hits = [], []
@@ -177,9 +178,70 @@ def scan_month(browser,index,year,month, *, run=run_with_retry):
         details.append({"from":lo.isoformat(),"until":hi.isoformat(),**info})
         hits.extend(records)
     walk(first,after)
-    records=[payload(index,h,year,month) for h in hits]
-    if len({r["p_kimlik"] for r in records})!=len(records) or len({r["p_url"] for r in records})!=len(records):
-        raise ValueError("Ay boyunca yinelenen kimlik veya URL")
+    return details,hits
+
+
+# Only fixed, application-generated error descriptions and numeric source IDs
+# are permitted in logs/queue diagnostics. Never log raw response or content.
+PAYLOAD_CODES = {
+    "Hedef ay dışında belge": "TARIH_UYUSMAZLIGI",
+    "Eksik kaynak kimliği veya slug": "KIMLIK_VEYA_SLUG",
+    "Kaynak kimliği çakışması": "KAYNAK_KIMLIGI_CAKISMASI",
+    "Belge başlığı yok": "BASLIK_EKSIK",
+    "Belge metni yok": "METIN_EKSIK",
+    "Karar metni eksik; ayrıntı sayfası kontrolü gerekli": "METIN_COK_KISA",
+    "Geçersiz kaynak zaman damgası": "ZAMAN_DAMGASI",
+    "Geçersiz metaveri": "METAVERI",
+    "Gündem dosya metaverisi geçersiz": "DOSYA_METAVERI",
+}
+
+
+def safe_id(value):
+    value=str(value)
+    return value if re.fullmatch(r"[0-9]{1,20}",value) else "BILINMIYOR"
+
+
+def prepare_month(index,hits,year,month):
+    records,issues=[],[]
+    by_id,by_url=defaultdict(list),defaultdict(list)
+    for h in hits:
+        identifier=safe_id(h.get("id"))
+        try:
+            record=payload(index,h,year,month)
+        except (ValueError,TypeError,OverflowError) as exc:
+            issues.append({"id":identifier,"code":PAYLOAD_CODES.get(str(exc),"PAYLOAD_BICIMI")})
+            continue
+        records.append(record)
+        by_id[record["p_kimlik"]].append(identifier)
+        by_url[record["p_url"].rstrip("/")].append(identifier)
+    for groups,code in ((by_id,"YINELENEN_ID"),(by_url,"YINELENEN_URL")):
+        for ids in groups.values():
+            if len(ids)>1:
+                for identifier in ids:
+                    issues.append({"id":identifier,"code":code})
+    for r in records:
+        if len(json.dumps({"p_records":[r]},ensure_ascii=False).encode())>MAX_BYTES:
+            issues.append({"id":safe_id(r["p_kimlik"]),"code":"BELGE_BOYUTU"})
+    summary=Counter(i["code"] for i in issues)
+    print(f"PAYLOAD_OZET: kaynak={index} ay={year}-{month:02d} toplam={len(hits)} "
+          f"hazir={len(records)} sorun={len(issues)} nedenler={json.dumps(summary,sort_keys=True)}",flush=True)
+    for issue in issues[:100]:
+        print(f"PAYLOAD_KONTROL: id={issue['id']} neden={issue['code']}",flush=True)
+    return records,issues
+
+
+class MonthPreparationError(ValueError):
+    def __init__(self,total,details,issues):
+        self.total=total
+        self.details=details+[{"payload_validation":{"issue_count":len(issues),"issues":issues[:100]}}]
+        super().__init__("Kaynak kayitlari mutabik; payload incelemesi gerekiyor")
+
+
+def scan_month(browser,index,year,month, *, run=run_with_retry):
+    details,hits=collect_month(browser,index,year,month,run=run)
+    records,issues=prepare_month(index,hits,year,month)
+    if issues:
+        raise MonthPreparationError(len(hits),details,issues)
     return details,records
 
 
@@ -222,6 +284,11 @@ def process(api,browser,row, *, scan=scan_month):
         api.patch(row,status="completed" if records else "empty",checked_at=now(),last_error=None,
                   total_records=len(records),saved_records=saved,new_versions=versions,scan_details=details)
         print(f"ARSIV_OK: {key} kayit={saved} yeni_surum={versions}",flush=True)
+    except MonthPreparationError as exc:
+        api.patch(row,status="review",last_error="PAYLOAD_KONTROL",checked_at=now(),
+                  total_records=exc.total,scan_details=exc.details)
+        print(f"ARSIV_HATA: {key} review PAYLOAD_KONTROL",flush=True)
+        raise RuntimeError(f"{key}: PAYLOAD_KONTROL; durum=review") from None
     except CapacityLimit:
         api.patch(row,status="retry",attempts=attempts-1,last_error="CapacityLimit",checked_at=now())
         print(f"ARSIV_DURDU: {key} veritabani kapasite korumasi",flush=True)
@@ -244,9 +311,20 @@ def process(api,browser,row, *, scan=scan_month):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode",choices=("pilot","next"),default="pilot")
+    parser.add_argument("--mode",choices=("pilot","next","diagnose"),default="pilot")
     parser.add_argument("--limit",type=int,choices=(1,2,3,4),default=2)
     args=parser.parse_args()
+    if args.mode=="diagnose":
+        # Read-only targeted check; does not initialize database access.
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(headless=True)
+            try:
+                details,hits=collect_month(browser,"meclis-karar",2026,11)
+                records,issues=prepare_month("meclis-karar",hits,2026,11)
+                print(f"TESHIS_TAMAM: kaynak={len(hits)} hazir={len(records)} sorun={len(issues)}",flush=True)
+            finally:
+                browser.close()
+        return
     api=Api(os.environ.get("SUPABASE_URL",""),os.environ.get("SUPABASE_SECRET_KEY",""))
     windows=select_windows(api.windows(),args.mode,args.limit,datetime.now(ZONE).date())
     print(f"ARSIV_KUYRUK: secilen={len(windows)} mod={args.mode}",flush=True)
