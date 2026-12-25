@@ -118,6 +118,9 @@ saklanabiliyor ve kalan + ayrılan = kaynak toplamı ise kalanlar atomik
 gruplarla yazılır. Ay durumu `review` olarak kalır; doğrulanmış toplam ile
 kaydedilen sayı ayrı tutulur. Belirsiz kimlik veya yinelenen kayıt varsa
 kısmi aktarım yapılmaz. `repair` yalnız Kasım 2026 karar penceresini ve dört
-denemeden sonraki tek manuel yeniden çalıştırmayı seçer; zamanlanmış `next`
+denemeden sonraki manuel yeniden çalıştırmayı seçer. #21 kaynak bağlantısı
+zaman aşımında kaldı; #22 canlı aktarımı 132 yeni karar sürümüyle başarıyla
+doğrulandı. Bu nedenle yalnız beşinci deneme `InitialSearchTransientError`
+nedeniyle kesilmişse altıncı, son manuel deneme de seçilebilir; zamanlanmış `next`
 modu inceleme durumundaki pencereye dokunmaz. Diğer pencerelerin taraması
 ayrı devam edebilir. Başarısız servis/kapasite kontrolünde aktarım durur.

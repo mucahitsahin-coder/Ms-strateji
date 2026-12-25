@@ -23,6 +23,16 @@ class BulkTest(unittest.TestCase):
               self.row(month="2026-11-01",status="review",attempts=5)]
         self.assertEqual(select_windows(rows,"repair",2,date(2026,12,25)),rows[:1])
         self.assertEqual(select_windows(rows,"next",2,date(2026,12,25)),[])
+    def test_repair_after_verified_source_recovery_is_bounded(self):
+        row=self.row(month="2026-11-01",status="review",attempts=5)
+        row["last_error"]="InitialSearchTransientError"
+        today=date(2026,12,26)
+        self.assertEqual(select_windows([row],"repair",2,today),[row])
+        self.assertEqual(select_windows([row],"next",2,today),[])
+        for error in ("PAYLOAD_KONTROL","ApiFailure HTTP 403","SearchTransientError",None):
+            self.assertEqual(select_windows([dict(row,last_error=error)],"repair",2,today),[])
+        self.assertEqual(select_windows([dict(row,attempts=6)],"repair",2,today),[])
+        self.assertEqual(select_windows([dict(row,source_code="IBB-GUNDEM")],"repair",2,today),[])
     def test_partial_archives_only_good_records_and_preserves_source_count(self):
         from unittest.mock import patch
         from scripts.ibb_tarih_filtre import midnight_ms

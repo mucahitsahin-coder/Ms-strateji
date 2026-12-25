@@ -117,11 +117,14 @@ class Api:
 def select_windows(rows, mode, limit, today):
     closed = today.replace(day=1).isoformat()
     if mode == "repair":
-        # Explicit one-off retry of the diagnosed review window only. Never reset
-        # its attempt count or select it from the scheduled queue.
+        # Explicit manual repair of the diagnosed review window only. After #21's
+        # source navigation timeout and #22's verified successful live transfer,
+        # allow one additional attempt (6th); never reset or schedule the counter.
         return [r for r in rows if (r["source_code"],r["month_start"])==REPAIR
                 and r["month_start"]<closed and r["status"]=="review"
-                and r["attempts"]==MAX_ATTEMPTS][:1]
+                and (r["attempts"]==MAX_ATTEMPTS or
+                     (r["attempts"]==MAX_ATTEMPTS+1 and
+                      r.get("last_error")=="InitialSearchTransientError"))][:1]
     if mode == "pilot":
         by_key = {(r["source_code"],r["month_start"]):r for r in rows}
         selected = [by_key[k] for k in PILOT]
