@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
 from io import BytesIO
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote, quote
 
 import requests
 from pypdf import PdfReader
@@ -28,6 +28,12 @@ KEY = os.environ[
 ].strip()
 
 MAX = 50 * 1024 * 1024
+DB_SOFT_LIMIT = 350 * 1024 * 1024
+STORAGE_SOFT_LIMIT = 650 * 1024 * 1024
+SOURCE = os.getenv("PDF_SOURCE", "IBB-GUNDEM")
+LIMIT = int(os.getenv("PDF_LIMIT", "2"))
+if SOURCE not in ("IBB-GUNDEM", "IETT-RAPOR") or not 1 <= LIMIT <= 4:
+    raise ValueError("Gecersiz arsiv kapsamı")
 
 TABLE = "/rest/v1/pdf_archive"
 
@@ -85,24 +91,24 @@ def queue():
 
     for state in ("pending", "failed"):
 
-        if len(rows) == 2:
+        if len(rows) == LIMIT:
             break
 
         q = {
 
             "select":
-                "id,pdf_url,status,retry_count",
+                "id,pdf_url,status,retry_count,source_code",
 
             "status": "eq." + state,
 
-            "source_code": "eq.IBB-GUNDEM",
+            "source_code": "eq." + SOURCE,
 
             "order": (
                 "retry_count.asc,"
                 "created_at.asc,id.asc"
             ),
 
-            "limit": 2 - len(rows)
+            "limit": LIMIT - len(rows)
         }
 
         if state == "failed":
@@ -171,21 +177,49 @@ def save(row, values):
 # PDF INDIRME
 # =====================================
 
-def download(url):
+class CapacityStop(RuntimeError):
+    pass
 
-    if not re.fullmatch(
 
-        r"https://uploads\.ibb\.istanbul/"
-        r"uploads/[A-Za-z0-9_.%-]+\.pdf",
+def check_capacity(additional_bytes=0, text_bytes=0):
+    try:
+        usage = db("POST", "/rest/v1/rpc/ms_pdf_arsiv_kapasite", json={}).json()
+    except Exception as exc:
+        raise CapacityStop("Kapasite sorgusu basarisiz") from exc
+    if (not isinstance(usage, dict) or type(usage.get("db_bytes")) is not int
+            or type(usage.get("storage_bytes")) is not int
+            or min(usage["db_bytes"], usage["storage_bytes"]) < 0):
+        raise CapacityStop("Kapasite dogrulanamadi")
+    if (usage["db_bytes"] + 3 * text_bytes >= DB_SOFT_LIMIT
+            or usage["storage_bytes"] + additional_bytes >= STORAGE_SOFT_LIMIT):
+        raise CapacityStop("Ucretsiz kapasite korumasi")
+    print(f"KAPASITE: db={usage['db_bytes']} storage={usage['storage_bytes']}", flush=True)
 
-        url,
 
-        re.I
-    ):
+def approved_url(url, source):
+    if source not in ("IBB-GUNDEM", "IETT-RAPOR") or not isinstance(url, str):
+        raise ValueError("Beklenmeyen PDF kaynagi")
+    if any(ord(c) < 32 or ord(c) == 127 for c in url):
+        raise ValueError("Beklenmeyen PDF adresi")
+    host, prefix = {
+        "IBB-GUNDEM": ("uploads.ibb.istanbul", "/uploads/"),
+        "IETT-RAPOR": ("iett.istanbul", "/BBImages/Slider/Image/"),
+    }[source]
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or parts.netloc.lower() != host
+            or parts.query or parts.fragment or not parts.path.startswith(prefix)):
+        raise ValueError("Beklenmeyen PDF adresi")
+    name = unquote(parts.path[len(prefix):], errors="strict")
+    if (not name.lower().endswith(".pdf") or len(name) > 512
+            or any(c in name for c in "/\\%?#") or name.startswith(".")
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+        raise ValueError("Beklenmeyen PDF dosya adi")
+    return "https://" + host + prefix + quote(name, safe="-_.()")
 
-        raise ValueError(
-            "Beklenmeyen PDF adresi"
-        )
+
+def download(url, source=SOURCE):
+
+    url = approved_url(url, source)
 
     for i in range(2):
 
@@ -348,7 +382,10 @@ def process(row):
 
     try:
 
-        raw = download(row["pdf_url"])
+        if row.get("source_code") != SOURCE:
+            raise ValueError("Kuyruk kaynagi uyumsuz")
+        check_capacity(MAX)
+        raw = download(row["pdf_url"], SOURCE)
 
         if not raw.startswith(b"%PDF-"):
 
@@ -410,12 +447,15 @@ def process(row):
         ).hexdigest()
 
         path = (
-            "IBB-GUNDEM/"
+            SOURCE + "/"
             + sha
             + ".pdf"
         )
 
         step = "Storage"
+        # Conservative allowance for UTF-8 content plus duplicated JSON/text.
+        text_bytes = sum(len(p["text"].encode("utf-8")) for p in pages)
+        check_capacity(len(raw), text_bytes)
 
         db(
 
@@ -483,6 +523,10 @@ def process(row):
             )
         }
 
+    except CapacityStop:
+        # Do not consume an attempt or mark capacity-limited records failed.
+        raise
+
     except Exception as exc:
 
         reason = (
@@ -536,7 +580,7 @@ def process(row):
 
 if __name__ == "__main__":
 
-    print("MS STRATEJI PDF ARSIV V3")
+    print("MS STRATEJI PDF ARSIV V4:", SOURCE)
 
     rows = queue()
 
@@ -562,6 +606,9 @@ if __name__ == "__main__":
 
             ok += int(process(row))
 
+        except CapacityStop as exc:
+            print("KAPASITE DURDU:", str(exc), flush=True)
+            raise SystemExit(1)
         except Exception as exc:
 
             print(
@@ -616,3 +663,4 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     print("ISLEM TAMAMLANDI")
+

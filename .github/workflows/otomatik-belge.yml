@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ms-strateji-otomatik-belge
+  group: ms-strateji-pdf-archive
   cancel-in-progress: false
 
 jobs:
@@ -67,3 +67,4 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: |
           python scripts/otomatik_ocr.py
+
