@@ -28,6 +28,7 @@ KEY = os.environ[
 ].strip()
 
 MAX = 50 * 1024 * 1024
+OVERSIZE_MESSAGE = "PDF 50 MB ustunde"
 DB_SOFT_LIMIT = 350 * 1024 * 1024
 STORAGE_SOFT_LIMIT = 650 * 1024 * 1024
 SOURCE = os.getenv("PDF_SOURCE", "IBB-GUNDEM")
@@ -114,6 +115,8 @@ def queue():
         if state == "failed":
 
             q["retry_count"] = "lt.3"
+            # Keep the failed row visible, but do not re-download a known oversized PDF.
+            q["error_message"] = "isdistinct.PDF indirme | " + OVERSIZE_MESSAGE
 
         rows.extend(
 
@@ -271,6 +274,10 @@ def download(url, source=SOURCE):
 
                 else:
 
+                    size = r.headers.get("Content-Length", "")
+                    if size.isdigit() and int(size) > MAX:
+                        raise ValueError(OVERSIZE_MESSAGE)
+
                     buf = bytearray()
 
                     for part in r.iter_content(
@@ -281,9 +288,7 @@ def download(url, source=SOURCE):
 
                         if len(buf) > MAX:
 
-                            raise ValueError(
-                                "PDF 50 MB ustunde"
-                            )
+                            raise ValueError(OVERSIZE_MESSAGE)
 
                     return bytes(buf)
 
@@ -364,6 +369,9 @@ def download(url, source=SOURCE):
             }
         )
 
+        if r.returncode == 63:
+            raise ValueError(OVERSIZE_MESSAGE)
+
         if r.returncode or r.stdout != "200":
 
             raise ValueError(
@@ -374,9 +382,7 @@ def download(url, source=SOURCE):
 
         if f.stat().st_size > MAX:
 
-            raise ValueError(
-                "PDF 50 MB ustunde"
-            )
+            raise ValueError(OVERSIZE_MESSAGE)
 
         return f.read_bytes()
 
