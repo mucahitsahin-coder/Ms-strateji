@@ -48,3 +48,32 @@ class IskiSourceTest(unittest.TestCase):
                     "https://www.sp.gov.tr/wp-content/uploads/2026/11/iski_26_pp.pdf?x=1"):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 archive.approved_url(url, "ISKI-SP-RAPOR")
+
+
+    def test_queue_excludes_oversize_but_retries_other_errors(self):
+        with patch.object(archive, "SOURCE", "ISKI-SP-RAPOR"), patch.object(archive, "LIMIT", 2), patch.object(archive, "db") as db:
+            db.return_value.json.return_value = []
+            archive.queue()
+            pending, failed = [call.kwargs["params"] for call in db.call_args_list]
+            self.assertNotIn("error_message", pending)
+            self.assertEqual(failed["retry_count"], "lt.3")
+            self.assertEqual(failed["error_message"], "isdistinct.PDF indirme | PDF 50 MB ustunde")
+
+    def test_known_size_is_rejected_before_streaming(self):
+        with patch.object(archive.requests, "get") as get:
+            response = get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.headers = {"Content-Length": str(archive.MAX + 1)}
+            with self.assertRaisesRegex(ValueError, "PDF 50 MB ustunde"):
+                archive.download("https://cdn.iski.istanbul/uploads/a.pdf", "ISKI-RAPOR")
+            response.iter_content.assert_not_called()
+            self.assertEqual(get.call_count, 1)
+
+    def test_streamed_size_limit(self):
+        with patch.object(archive, "MAX", 8), patch.object(archive.requests, "get") as get:
+            response = get.return_value.__enter__.return_value
+            response.status_code = 200
+            response.headers = {}
+            response.iter_content.return_value = [b"12345678", b"9"]
+            with self.assertRaisesRegex(ValueError, "PDF 50 MB ustunde"):
+                archive.download("https://cdn.iski.istanbul/uploads/a.pdf", "ISKI-RAPOR")
