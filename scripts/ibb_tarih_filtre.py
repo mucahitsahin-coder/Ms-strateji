@@ -1,0 +1,193 @@
+"""Verify the public IBB date-filter UI without replaying network requests."""
+import calendar
+import re
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+from playwright.sync_api import expect, sync_playwright
+
+BASE = "https://www.ibb.istanbul/ibb/buyuksehir-belediye-meclisi/"
+SEARCH = "https://search.ibb.istanbul/multi-search"
+SOURCES = {
+    "meclis-karar": ("meclis-kararlari-ve-karar-ozetleri/", "tarih"),
+    "meclis-gundem": ("meclis-gundemi-ve-komisyon-raporlari/", "baslama"),
+}
+ZONE = ZoneInfo("Europe/Istanbul")
+
+
+def midnight_ms(day):
+    return int(datetime.combine(day, time.min, ZONE).timestamp() * 1000)
+
+
+def month_window(year, month):
+    first = date(year, month, 1)
+    after = date(year, month, calendar.monthrange(year, month)[1]) + timedelta(days=1)
+    return first, after
+
+
+def filter_window(value, field):
+    """Parse only an unambiguous conjunction of numeric date bounds.
+
+    Unknown conditions are rejected, rather than silently narrowing a search.
+    Returns the effective half-open interval in integer milliseconds.
+    """
+    values = [value] if isinstance(value, str) else value
+    if not isinstance(values, list) or not values or not all(isinstance(v, str) for v in values):
+        raise ValueError("Beklenmeyen tarih filtresi biçimi")
+    terms = [t.strip() for v in values for t in re.split(r"\s+AND\s+", v)]
+    lower, upper = [], []
+    for term in terms:
+        term = term.strip(" ()")
+        match = re.fullmatch(rf"{re.escape(field)}\s*(>=|<=|>|<)\s*(\d+)", term)
+        if match:
+            op, raw = match.groups()
+            n = int(raw)
+            if op in (">", ">="):
+                lower.append(n + (op == ">"))
+            else:
+                upper.append(n + (op == "<="))
+            continue
+        match = re.fullmatch(rf"{re.escape(field)}\s+(\d+)\s+TO\s+(\d+)", term)
+        if not match:
+            raise ValueError("Bilinmeyen veya ek filtre koşulu")
+        lower.append(int(match[1]))
+        upper.append(int(match[2]) + 1)
+    if not lower or not upper or max(lower) >= min(upper):
+        raise ValueError("Eksik veya ters tarih sınırı")
+    return max(lower), min(upper)
+
+
+def covers_month(query, index, field, first, after):
+    if (query.get("indexUid") != index or query.get("page") != 1
+            or query.get("q", "") or query.get("sort") != [f"{field}:desc"]):
+        return False
+    try:
+        lo, hi = filter_window(query.get("filter"), field)
+    except ValueError:
+        return False
+    # The public date picker may interpret dates at UTC midnight or include
+    # the last day. A one-day buffer on either side avoids dropping edge hits;
+    # refuse a broader or incomplete range and trim locally after pagination.
+    return (midnight_ms(first - timedelta(days=2)) <= lo <= midnight_ms(first)
+            and midnight_ms(after) <= hi <= midnight_ms(after + timedelta(days=2)))
+
+
+def validate_result(result, index, field, bounds, expected_page=1):
+    if result.get("indexUid") != index or result.get("page") != expected_page:
+        raise ValueError("Yanlış kaynak veya sayfa")
+    hits, total, per_page, pages = (result.get(k) for k in ("hits", "totalHits", "hitsPerPage", "totalPages"))
+    if (not isinstance(hits, list) or any(type(v) is not int for v in (total, per_page, pages))
+            or total < 0 or per_page <= 0 or pages < 0):
+        raise ValueError("Eksik veya geçersiz sonuç sayacı")
+    expected_pages = (total + per_page - 1) // per_page
+    if (pages != expected_pages and not (total == 0 and pages == 1)):
+        raise ValueError("Sayfa sayısı tutarsız")
+    if expected_page > max(1, expected_pages) or len(hits) != max(0, min(per_page, total - (expected_page - 1) * per_page)):
+        raise ValueError("Eksik veya fazla sonuç")
+    ids = set()
+    lo, hi = bounds
+    for hit in hits:
+        if not isinstance(hit, dict):
+            raise ValueError("Geçersiz belge")
+        stamp, identifier = hit.get(field), hit.get("id")
+        if type(stamp) is not int or not lo <= stamp < hi:
+            raise ValueError("Tarih aralığı dışında belge")
+        if type(identifier) not in (int, str) or not str(identifier) or str(identifier) in ids:
+            raise ValueError("Eksik veya yinelenen belge kimliği")
+        ids.add(str(identifier))
+    return hits
+
+
+def queries(response, index):
+    if response.url != SEARCH or response.request.method != "POST":
+        return []
+    try:
+        payload = response.request.post_data_json
+        return [q for q in payload["queries"] if isinstance(q, dict) and q.get("indexUid") == index]
+    except (TypeError, KeyError, ValueError):
+        return []
+
+
+def diagnose(page, index, path, field, year, month):
+    first, after = month_window(year, month)
+    with page.expect_response(lambda r: any(q.get("sort") for q in queries(r, index)), timeout=60000) as initial:
+        page.goto(BASE + path, wait_until="domcontentloaded", timeout=90000)
+    if not initial.value.ok:
+        raise RuntimeError(f"İlk arama HTTP {initial.value.status}")
+    page.get_by_text("DETAY", exact=True).first.wait_for(timeout=30000)
+    panel = page.get_by_role("button", name="Filtreleri Göster", exact=True)
+    if panel.is_visible():
+        panel.click()
+    toggle = page.get_by_role("button", name="Filtreleme için tarih aralığı seçin", exact=True)
+    toggle.click(timeout=10000)
+    expect(toggle).to_have_attribute("aria-expanded", "true")
+    start = page.locator("input#dateFrom[type=date]:visible")
+    end = page.locator("input#dateTo[type=date]:visible")
+    start_value = (first - timedelta(days=1)).isoformat()
+    end_value = after.isoformat()
+
+    observed = []
+    def matches(response):
+        for query in queries(response, index):
+            if query.get("filter") is not None:
+                # Log only known numeric bounds, not arbitrary request headers or data.
+                try:
+                    bounds = filter_window(query["filter"], field)
+                    observed.append(bounds)
+                except ValueError:
+                    pass
+            if covers_month(query, index, field, first, after):
+                return True
+        return False
+
+    try:
+        with page.expect_response(matches, timeout=30000) as pending:
+            start.fill(start_value)
+            end.fill(end_value)
+            end.blur()
+        response = pending.value
+    except Exception:
+        print(f"Tarih filtre sınırları (gözlenen): {observed[-5:]}")
+        raise
+    expect(start).to_have_value(start_value)
+    expect(end).to_have_value(end_value)
+    if not response.ok:
+        raise RuntimeError(f"Filtre araması HTTP {response.status}")
+    query = next(q for q in queries(response, index) if covers_month(q, index, field, first, after))
+    bounds = filter_window(query["filter"], field)
+    results = [r for r in response.json()["results"] if r.get("indexUid") == index]
+    if len(results) != 1:
+        raise ValueError("Beklenen tek kaynak yanıtı alınamadı")
+    result = results[0]
+    if result.get("hitsPerPage") != query.get("hitsPerPage"):
+        raise ValueError("İstek ve yanıt sayfa boyutu farklı")
+    hits = validate_result(result, index, field, bounds)
+    in_month = sum(midnight_ms(first) <= h[field] < midnight_ms(after) for h in hits)
+    print(f"::notice::{index} {year}-{month:02d}: UI aralığı {start_value} / {end_value}; "
+          f"aralık toplamı={result['totalHits']}, sayfa={result['totalPages']}, "
+          f"ilk sayfada aya ait={in_month}; sınırlar={bounds}")
+    if result["totalHits"] >= 1000:
+        print("::warning::1000 kayıt sınırı: tam tarama için pencere bölünmeli")
+
+
+def main():
+    failed = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        for index, (path, field) in SOURCES.items():
+            for year, month in ((2019, 6), (2026, 6)):
+                page = browser.new_page(locale="tr-TR", timezone_id="Europe/Istanbul")
+                try:
+                    diagnose(page, index, path, field, year, month)
+                except Exception as exc:
+                    failed.append(f"{index}/{year}-{month}")
+                    print(f"::error::{index} {year}-{month}: {type(exc).__name__}: {str(exc).splitlines()[:1]}")
+                finally:
+                    page.close()
+        browser.close()
+    if failed:
+        raise SystemExit("Başarısız: " + ", ".join(failed))
+
+
+if __name__ == "__main__":
+    main()
