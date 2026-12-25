@@ -1,0 +1,134 @@
+"""52/A: bounded read-only inventory using the verified public website UI."""
+import csv
+import json
+import re
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright, expect
+from scripts.ibb_tarih_filtre import (
+    SOURCES, diagnose, filter_window, midnight_ms, month_window, queries, validate_result,
+)
+
+WINDOWS = ((2019, 6), (2026, 6))
+OUTPUT = Path("pilot-rapor")
+CAP = 1000
+SOURCE_CODES = {"meclis-karar": "IBB-KARAR", "meclis-gundem": "IBB-GUNDEM"}
+
+
+def same_query(q, original, field, bounds, page_no):
+    """Accept only the same observed search with a new page number."""
+    if q.get("page") != page_no:
+        return False
+    try:
+        if filter_window(q.get("filter"), field) != bounds:
+            return False
+    except ValueError:
+        return False
+    omit = {"page", "filter"}
+    return {k: v for k, v in q.items() if k not in omit} == {
+        k: v for k, v in original.items() if k not in omit
+    }
+
+
+class Window:
+    def __init__(self, index, field, year, month, bounds, first_result):
+        self.index, self.field, self.year, self.month = index, field, year, month
+        self.bounds = bounds
+        first, after = month_window(year, month)
+        self.target = midnight_ms(first), midnight_ms(after)
+        self.total = first_result["totalHits"]
+        self.pages = first_result["totalPages"]
+        self.per_page = first_result["hitsPerPage"]
+        self.next_page = 1
+        self.ids = {}
+        if self.total >= CAP or self.pages >= 50:
+            raise ValueError("Kapasite siniri: alt pencere ile kontrol gerekli")
+        self.add(first_result)
+
+    def add(self, result):
+        if (result.get("totalHits"), result.get("totalPages"), result.get("hitsPerPage")) != (
+            self.total, self.pages, self.per_page
+        ):
+            raise ValueError("Sayfalama sirasinda toplam veya sayfa boyutu degisti")
+        hits = validate_result(result, self.index, self.field, self.bounds, self.next_page)
+        new_ids = {str(h["id"]): h[self.field] for h in hits}
+        if self.ids.keys() & new_ids.keys():
+            raise ValueError("Sayfalar arasinda yinelenen belge ID")
+        self.ids.update(new_ids)
+        self.next_page += 1
+
+    def finish(self):
+        if len(self.ids) != self.total or self.next_page != max(1, self.pages) + 1:
+            raise ValueError("Tum sayfalar veya benzersiz belgeler tamamlanmadi")
+        lo, hi = self.target
+        in_month = sum(lo <= stamp < hi for stamp in self.ids.values())
+        return {
+            "kaynak": SOURCE_CODES[self.index], "ay": f"{self.year}-{self.month:02d}",
+            "arayuz_toplami": self.total, "sayfa": self.pages,
+            "benzersiz_belge": len(self.ids), "hedef_ay": in_month,
+            "tampon_dislanan": self.total - in_month,
+            "durum": "TAMAMLANDI" if in_month else "BOS_DOGRULANDI",
+            "hata": "",
+        }
+
+
+def read_page(page, index, field, query, bounds, page_no):
+    # Click the public pagination control; never replay the request/credentials.
+    locator = page.locator("a:visible, button:visible").filter(
+        has_text=re.compile(rf"^\s*{page_no}\s*$")
+    )
+    expect(locator).to_have_count(1, timeout=15000)
+    with page.expect_response(
+        lambda r: any(same_query(q, query, field, bounds, page_no) for q in queries(r, index)),
+        timeout=30000,
+    ) as pending:
+        locator.click()
+    response = pending.value
+    if not response.ok:
+        raise RuntimeError(f"Sayfa {page_no} HTTP {response.status}")
+    results = [r for r in response.json()["results"] if r.get("indexUid") == index]
+    if len(results) != 1:
+        raise ValueError("Beklenen tek kaynak yaniti alinamadi")
+    return results[0]
+
+
+def pilot(page, index, path, field, year, month):
+    query, result, bounds = diagnose(page, index, path, field, year, month)
+    window = Window(index, field, year, month, bounds, result)
+    for page_no in range(2, window.pages + 1):
+        window.add(read_page(page, index, field, query, bounds, page_no))
+    return window.finish()
+
+
+def main():
+    rows = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        for index, (path, field) in SOURCES.items():
+            for year, month in WINDOWS:
+                page = browser.new_page(locale="tr-TR", timezone_id="Europe/Istanbul")
+                try:
+                    row = pilot(page, index, path, field, year, month)
+                except Exception as exc:
+                    row = {"kaynak": SOURCE_CODES[index], "ay": f"{year}-{month:02d}",
+                           "arayuz_toplami": None, "sayfa": None, "benzersiz_belge": None,
+                           "hedef_ay": None, "tampon_dislanan": None,
+                           "durum": "KONTROL_GEREKIYOR",
+                           "hata": f"{type(exc).__name__}: {str(exc).splitlines()[0]}"}
+                finally:
+                    page.close()
+                rows.append(row)
+                print("PILOT:", json.dumps(row, ensure_ascii=False), flush=True)
+        browser.close()
+    OUTPUT.mkdir(exist_ok=True)
+    with (OUTPUT / "envanter.csv").open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+    if any(r["durum"] == "KONTROL_GEREKIYOR" for r in rows):
+        raise SystemExit("Pilot eksik; arşiv yazımı yapılmadı.")
+    print("PILOT_TAMAMLANDI:", sum(r["hedef_ay"] for r in rows), "belge")
+
+
+if __name__ == "__main__":
+    main()
