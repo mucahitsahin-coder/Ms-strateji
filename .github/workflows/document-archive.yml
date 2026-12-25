@@ -13,7 +13,7 @@ concurrency:
 jobs:
   belge-arsivleme:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Altyapi kurulumu
@@ -21,25 +21,31 @@ jobs:
           python3 -m pip install playwright "psycopg[binary]"
           python3 -m playwright install --with-deps chromium
 
-      - name: Belgeleri arsivle
+      - name: Oturum destekli arsivleme
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           python3 <<'PY'
           import os
+          import re
           import json
-          import time
           import hashlib
-
           from urllib.parse import urlparse, urldefrag
 
           import psycopg
           from psycopg.rows import dict_row
           from playwright.sync_api import sync_playwright
 
-          HOSTS = {
-              "www.ibb.istanbul",
-              "ibb.istanbul"
+          BASE = (
+              "https://www.ibb.istanbul/ibb/"
+              "buyuksehir-belediye-meclisi/"
+          )
+
+          SOURCES = {
+              "IBB-KARAR":
+                  BASE + "meclis-kararlari-ve-karar-ozetleri/",
+              "IBB-GUNDEM":
+                  BASE + "meclis-gundemi-ve-komisyon-raporlari/"
           }
 
           def allowed(url):
@@ -71,197 +77,12 @@ jobs:
               else:
                   route.continue_()
 
-          def read_document(browser, doc, summary):
-
-              original = urlparse(doc["document_url"])
-
-              if (
-                  not allowed(doc["document_url"])
-                  or original.hostname not in HOSTS
-              ):
-                  raise ValueError("Izin disi kaynak")
-
-              path = original.path.rstrip("/")
-
-              addresses = list(dict.fromkeys([
-                  doc["document_url"],
-                  "https://www.ibb.istanbul" + path + "/",
-                  "https://ibb.istanbul" + path
-              ]))
-
-              last_error = "Icerik okunamadi"
-
-              for url in addresses:
-
-                  page = browser.new_page(
-                      locale="tr-TR",
-                      service_workers="block"
-                  )
-
-                  page.route("**/*", route_handler)
-
-                  stage = "baglanti"
-
-                  try:
-
-                      response = page.goto(
-                          url,
-                          wait_until="commit",
-                          timeout=25000
-                      )
-
-                      if not response:
-                          raise RuntimeError("HTTP cevabi yok")
-
-                      summary.append(
-                          f"HTTP {response.status}: {url}"
-                      )
-
-                      if response.status in (401, 403, 429):
-                          raise PermissionError(
-                              f"HTTP {response.status}"
-                          )
-
-                      if response.status >= 400:
-                          raise RuntimeError(
-                              f"HTTP {response.status}"
-                          )
-
-                      final = urlparse(page.url)
-
-                      if (
-                          final.hostname not in HOSTS
-                          or not allowed(page.url)
-                          or final.path.rstrip("/") != path
-                      ):
-                          raise ValueError(
-                              "Beklenmeyen yonlendirme"
-                          )
-
-                      stage = "sayfa-icerigi"
-
-                      page.wait_for_load_state(
-                          "domcontentloaded",
-                          timeout=20000
-                      )
-
-                      page.wait_for_timeout(3500)
-
-                      data = page.evaluate("""
-                          () => {
-                              const root =
-                                  document.querySelector('main')
-                                  || document.querySelector(
-                                      '[role="main"]'
-                                  )
-                                  || document.querySelector(
-                                      'article'
-                                  );
-
-                              if (!root) return null;
-
-                              const copy = root.cloneNode(true);
-
-                              copy.querySelectorAll(
-                                  'nav,header,footer,script,style'
-                              ).forEach(e => e.remove());
-
-                              const links = Array.from(
-                                  root.querySelectorAll(
-                                      'a[href], iframe[src], embed[src]'
-                                  )
-                              ).map(e => e.href || e.src);
-
-                              return {
-                                  title: document.title,
-                                  text: copy.textContent || '',
-                                  links: links
-                              };
-                          }
-                      """)
-
-                      if not data:
-                          raise ValueError(
-                              "Ana icerik alani bulunamadi"
-                          )
-
-                      text = "\n".join(
-                          line.strip()
-                          for line in data["text"].splitlines()
-                          if line.strip()
-                      )
-
-                      pdfs = []
-
-                      for link in data["links"]:
-
-                          if not link:
-                              continue
-
-                          link = urldefrag(link)[0]
-
-                          if not allowed(link):
-                              continue
-
-                          p = urlparse(link).path.lower()
-
-                          if not p.endswith(".pdf"):
-                              continue
-
-                          if "kadin_ve_cocuk_rapor" in p:
-                              continue
-
-                          pdfs.append(link)
-
-                      pdfs = sorted(set(pdfs))
-
-                      if len(text) < 100 and not pdfs:
-                          raise ValueError(
-                              "Metin ve PDF adayi yetersiz"
-                          )
-
-                      result = {
-                          "title": data["title"],
-                          "text": text,
-                          "pdf_candidates": pdfs,
-                          "verification": "pending"
-                      }
-
-                      summary.append(
-                          f"Icerik: {len(text)} karakter"
-                          f" | PDF adayi: {len(pdfs)}"
-                      )
-
-                      return json.dumps(
-                          result,
-                          ensure_ascii=False,
-                          sort_keys=True
-                      )
-
-                  except PermissionError:
-                      raise
-
-                  except Exception as e:
-
-                      last_error = (
-                          stage + ": "
-                          + type(e).__name__
-                          + " - "
-                          + str(e)[:250]
-                      )
-
-                      summary.append(last_error)
-
-                  finally:
-                      page.close()
-
-                  time.sleep(2)
-
-              raise RuntimeError(last_error)
+          def path_key(url):
+              return urlparse(url).path.rstrip("/")
 
           summary = []
-          failures = 0
           successes = 0
+          failures = 0
 
           with psycopg.connect(
               os.environ["DATABASE_URL"],
@@ -275,35 +96,7 @@ jobs:
               ).fetchone()
 
               if role["role"] != "ms_runner":
-                  raise RuntimeError("Yanlis baglanti rolu")
-
-              documents = []
-
-              for source in (
-                  "IBB-KARAR",
-                  "IBB-GUNDEM"
-              ):
-
-                  rows = conn.execute(
-                      """
-                      SELECT
-                          id,
-                          source_code,
-                          title,
-                          document_url
-                      FROM public.discovered_documents
-                      WHERE status = 'discovered'
-                      AND source_code = %s
-                      ORDER BY discovered_at DESC, title
-                      LIMIT 2
-                      """,
-                      (source,)
-                  ).fetchall()
-
-                  documents.extend(rows)
-
-              if not documents:
-                  raise RuntimeError("Belge bulunamadi")
+                  raise RuntimeError("Yanlis baglanti hesabi")
 
               with sync_playwright() as p:
 
@@ -311,18 +104,197 @@ jobs:
                       headless=True
                   )
 
-                  for doc in documents:
+                  for code, source in SOURCES.items():
 
-                      summary.append(
-                          "\nBELGE: " + doc["title"]
+                      context = browser.new_context(
+                          locale="tr-TR",
+                          service_workers="block"
                       )
 
-                      stage = "belge-okuma"
+                      context.route(
+                          "**/*", route_handler
+                      )
+
+                      page = context.new_page()
+                      stage = "ana-liste"
 
                       try:
 
-                          content = read_document(
-                              browser, doc, summary
+                          rows = conn.execute(
+                              """
+                              SELECT id, title, document_url
+                              FROM public.discovered_documents
+                              WHERE source_code = %s
+                              AND status = 'discovered'
+                              """,
+                              (code,)
+                          ).fetchall()
+
+                          known = {
+                              path_key(r["document_url"]): r
+                              for r in rows
+                          }
+
+                          response = page.goto(
+                              source,
+                              wait_until="commit",
+                              timeout=40000
+                          )
+
+                          if not response or response.status >= 400:
+                              raise RuntimeError(
+                                  "Liste HTTP hatasi"
+                              )
+
+                          summary.append(
+                              f"{code}: Liste HTTP {response.status}"
+                          )
+
+                          stage = "detay-baglantisi"
+
+                          links = page.locator(
+                              "a[href]"
+                          ).filter(
+                              has_text=re.compile(
+                                  r"^\s*detay\s*$", re.I
+                              )
+                          )
+
+                          links.first.wait_for(
+                              state="visible",
+                              timeout=30000
+                          )
+
+                          hrefs = links.evaluate_all(
+                              "elements => elements.map(a => a.href)"
+                          )
+
+                          selected = None
+
+                          for i, href in enumerate(hrefs):
+
+                              key = path_key(href)
+
+                              if allowed(href) and key in known:
+
+                                  selected = (
+                                      i, href, known[key]
+                                  )
+
+                                  break
+
+                          if selected is None:
+                              raise RuntimeError(
+                                  "Kayitli detay bulunamadi"
+                              )
+
+                          index, target, doc = selected
+
+                          list_title = page.title()
+
+                          summary.append(
+                              "BELGE: " + doc["title"]
+                          )
+
+                          stage = "detay-tiklama"
+
+                          links.nth(index).click(
+                              timeout=30000
+                          )
+
+                          if len(context.pages) > 1:
+                              page = context.pages[-1]
+
+                          stage = "detay-yukleme"
+
+                          page.wait_for_url(
+                              lambda u: (
+                                  allowed(u)
+                                  and path_key(u) == path_key(target)
+                              ),
+                              wait_until="commit",
+                              timeout=30000
+                          )
+
+                          page.wait_for_function(
+                              """
+                              oldTitle => (
+                                  document.title !== oldTitle
+                                  && document.title.length > 5
+                              )
+                              """,
+                              arg=list_title,
+                              timeout=25000
+                          )
+
+                          stage = "icerik-okuma"
+
+                          page.wait_for_timeout(2500)
+
+                          data = page.evaluate("""
+                              () => {
+                                  const root =
+                                      document.querySelector('main')
+                                      || document.querySelector('[role="main"]')
+                                      || document.querySelector('article');
+
+                                  if (!root) return null;
+
+                                  return {
+                                      title: document.title,
+                                      text: root.innerText || '',
+                                      links: Array.from(
+                                          root.querySelectorAll(
+                                              'a[href],iframe[src],embed[src]'
+                                          )
+                                      ).map(e => e.href || e.src)
+                                  };
+                              }
+                          """)
+
+                          if not data:
+                              raise ValueError(
+                                  "Ana icerik bulunamadi"
+                              )
+
+                          text = "\n".join(
+                              line.strip()
+                              for line in data["text"].splitlines()
+                              if line.strip()
+                          )
+
+                          pdfs = []
+
+                          for url in data["links"]:
+
+                              if not url or not allowed(url):
+                                  continue
+
+                              url = urldefrag(url)[0]
+                              path = urlparse(url).path.lower()
+
+                              if (
+                                  path.endswith(".pdf")
+                                  and "kadin_ve_cocuk_rapor" not in path
+                              ):
+                                  pdfs.append(url)
+
+                          pdfs = sorted(set(pdfs))
+
+                          if len(text) < 100 and not pdfs:
+                              raise ValueError(
+                                  "Belge icerigi yetersiz"
+                              )
+
+                          content = json.dumps(
+                              {
+                                  "title": data["title"],
+                                  "text": text,
+                                  "pdf_candidates": pdfs,
+                                  "verification": "pending"
+                              },
+                              ensure_ascii=False,
+                              sort_keys=True
                           )
 
                           raw = content.encode("utf-8")
@@ -370,10 +342,9 @@ jobs:
                           )
 
                           summary.append(
-                              doc["source_code"]
-                              + " | " + state
-                              + " | Bayt: "
-                              + str(len(raw))
+                              f"{code}: {state}"
+                              f" | Karakter: {len(text)}"
+                              f" | PDF adayi: {len(pdfs)}"
                           )
 
                       except Exception as e:
@@ -386,17 +357,17 @@ jobs:
                                   or "SQLSTATE yok"
                               )
                           else:
-                              detail = str(e)[:300]
+                              detail = str(e)[:250]
 
                           summary.append(
-                              doc["source_code"]
-                              + " | HATA: "
-                              + stage
-                              + " | "
-                              + type(e).__name__
-                              + " | "
-                              + detail
+                              f"{code}: HATA"
+                              f" | Asama: {stage}"
+                              f" | {type(e).__name__}"
+                              f" | {detail}"
                           )
+
+                      finally:
+                          context.close()
 
                   browser.close()
 
