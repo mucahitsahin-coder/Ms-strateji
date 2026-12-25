@@ -60,9 +60,20 @@ class PilotTests(unittest.TestCase):
             return self.result(n,[(2*n-1,self.lo),(2*n,self.lo)],total=16,pages=8)
         with patch("scripts.ibb_arsiv_pilot.page_button",side_effect=button), patch(
                 "scripts.ibb_arsiv_pilot.read_page",side_effect=read) as reads, patch(
-                "scripts.ibb_arsiv_pilot.wait_visible_result"):
+                "scripts.ibb_arsiv_pilot.expect"):
             self.assertEqual(navigate_page(page,"meclis-karar","tarih",self.query,self.bounds,8,w)["page"],8)
         self.assertEqual([c.args[-1] for c in reads.call_args_list],[7,8])
+    def test_final_page_uses_verified_response_without_detail_href(self):
+        w=SimpleNamespace(total=3,pages=2,per_page=2)
+        page=MagicMock()
+        page_button_mock=MagicMock()
+        page_button_mock.count.return_value=1
+        with patch("scripts.ibb_arsiv_pilot.page_button",return_value=page_button_mock), patch(
+                "scripts.ibb_arsiv_pilot.read_page",return_value=self.result(2,[(3,self.lo)])), patch(
+                "scripts.ibb_arsiv_pilot.expect") as ui_wait:
+            self.assertEqual(navigate_page(page,"meclis-karar","tarih",self.query,self.bounds,2,w)["page"],2)
+            ui_wait.assert_not_called()
+
     def test_outside_filter(self):
         with self.assertRaises(ValueError):
             self.window().add(self.result(2,[(3,self.bounds[1])]))
