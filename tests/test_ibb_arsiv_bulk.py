@@ -3,7 +3,7 @@ from datetime import date
 from importlib import import_module
 from urllib.error import HTTPError
 from unittest.mock import Mock
-from scripts.ibb_arsiv_bulk import Api, ApiFailure, PROJECT_URL, chunks, process, scan_month, select_windows
+from scripts.ibb_arsiv_bulk import Api, ApiFailure, CapacityLimit, DB_SOFT_LIMIT, PROJECT_URL, chunks, process, scan_month, select_windows
 from scripts.ibb_arsiv_pilot import WindowCapacityError
 from scripts.ibb_tarih_filtre import SearchTransientError
 
@@ -48,6 +48,20 @@ class BulkTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 process(api,None,self.row(attempts=count),scan=Mock(side_effect=SearchTransientError("timeout")))
             self.assertEqual(api.patch.call_args.kwargs["status"],want)
+    def test_capacity_guard(self):
+        api=Api(PROJECT_URL,"sb_secret_test")
+        api.request=Mock(return_value=DB_SOFT_LIMIT)
+        with self.assertRaises(CapacityLimit):
+            api.save([{"p_kimlik":"x"}])
+        self.assertEqual(api.request.call_count,1)
+    def test_capacity_does_not_consume_attempt(self):
+        api=Mock()
+        api.patch.side_effect=lambda row,**kw:dict(row,**kw)
+        api.save.side_effect=CapacityLimit()
+        with self.assertRaises(CapacityLimit):
+            process(api,None,self.row(attempts=1),scan=lambda *a:([],[{"p_kimlik":"x"}]))
+        self.assertEqual(api.patch.call_args.kwargs["attempts"],1)
+        self.assertEqual(api.patch.call_args.kwargs["status"],"retry")
     def test_api_rejects_other_host(self):
         with self.assertRaises(ValueError): Api("https://example.com","sb_secret_test")
     def test_api_rate_limit_no_retry(self):
