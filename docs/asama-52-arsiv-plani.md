@@ -99,3 +99,11 @@ ve kullanıcı onayıyla. Ana dalda zamanlama ancak canlı aktarım ve kota dene
   kontrolüyle uygulanır; bu tam bir Supabase faturalama ölçümü değildir.
   GitHub harcama limiti $0 olarak doğrulandı. Yeni tarih ve PDF iş akışları
   ayrı aşamalardır.
+
+### Yoğun karar pencereleri
+Yedi sayfadan büyük karar aylarında, arayüzün gösterdiği UTC tarih sınırları
+ayrık küçük aralıklara bölünür. Alt aralıkların doğrulanmış toplamı üst
+aralığın gösterdiği toplamla birebir eşleşmedikçe yazım yapılmaz. Tarih
+seçicisinin tek gün veya farklı saatlerdeki kayıtları eksik döndürdüğü
+durumlarda bu mutabakat zorunludur. Kapasite ve doğrulama hatası incelemede
+kalır; dört kuyruk denemesinden sonra otomatik yeniden deneme olmaz.
