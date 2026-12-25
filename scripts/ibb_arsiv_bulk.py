@@ -1,0 +1,216 @@
+"""Controlled monthly archive writer. No model calls; no agenda PDF downloads."""
+import argparse
+from datetime import date, datetime
+import json
+import os
+import re
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+
+from playwright.sync_api import sync_playwright
+from scripts.ibb_arsiv_payload import payload, SOURCE_CODES
+from scripts.ibb_arsiv_pilot import pilot, WindowCapacityError
+from scripts.ibb_tarih_filtre import SOURCES, ZONE, month_window, run_with_retry, SearchTransientError
+
+PROJECT_URL = "https://wsmfqymouyptmvrktxgu.supabase.co"
+QUEUE = "ms_arsiv_ay_kuyrugu"
+INDEX = {v: k for k, v in SOURCE_CODES.items()}
+PILOT = (("IBB-KARAR", "2019-06-01"), ("IBB-GUNDEM", "2019-06-01"))
+TRANSIENT = {408, 500, 502, 503, 504}
+TERMINAL = {"completed", "empty"}
+MAX_ATTEMPTS = 3
+MAX_BYTES = 1_500_000
+
+
+class ApiFailure(RuntimeError):
+    def __init__(self, status=None):
+        self.status = status
+        super().__init__(f"Supabase HTTP {status}" if status else "Supabase transport error")
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Api:
+    def __init__(self, url, key, *, opener=None, sleep=time.sleep):
+        if url.rstrip("/") != PROJECT_URL:
+            raise ValueError("Supabase proje adresi doğrulanmadı")
+        if not key or not (key.startswith("sb_secret_") or key.count(".") == 2):
+            raise ValueError("Sunucu anahtarı eksik veya geçersiz")
+        self.headers = {"apikey": key, "Content-Type": "application/json",
+                        "User-Agent": "MS-STRATEJI-Archive/1.0"}
+        if not key.startswith("sb_secret_"):
+            self.headers["Authorization"] = "Bearer " + key
+        self.opener = opener or build_opener(NoRedirect())
+        self.sleep = sleep
+
+    def request(self, method, endpoint, params=None, data=None, prefer=None):
+        url = PROJECT_URL + "/rest/v1/" + endpoint
+        if params:
+            url += "?" + urlencode(params)
+        headers = dict(self.headers)
+        if prefer:
+            headers["Prefer"] = prefer
+        body = None if data is None else json.dumps(data, ensure_ascii=False).encode()
+        for attempt in range(3):
+            try:
+                with self.opener.open(Request(url, data=body, headers=headers, method=method), timeout=60) as response:
+                    raw = response.read(2_000_001)
+                if len(raw) > 2_000_000:
+                    raise ValueError("API yanıtı çok büyük")
+                return json.loads(raw)
+            except HTTPError as exc:
+                error = ApiFailure(exc.code)
+                if exc.code not in TRANSIENT or attempt == 2:
+                    raise error from None
+            except (URLError, TimeoutError, ConnectionError):
+                if attempt == 2:
+                    raise ApiFailure() from None
+            self.sleep(3 * 2 ** attempt)
+
+    def windows(self):
+        rows = self.request("GET", QUEUE, {"select": "*", "order": "month_start.desc,source_code.asc", "limit": "192"})
+        if not isinstance(rows, list) or len(rows) != 192:
+            raise ValueError("Kuyrukta 192 pencere bekleniyor")
+        return rows
+
+    def patch(self, row, **updates):
+        output = self.request("PATCH", QUEUE, {"source_code": "eq."+row["source_code"],
+                                             "month_start": "eq."+row["month_start"]},
+                              updates, "return=representation")
+        if not isinstance(output,list) or len(output)!=1 or any(output[0].get(k)!=v for k,v in updates.items() if k!="checked_at"):
+            raise ValueError("Kuyruk güncellemesi doğrulanmadı")
+        return output[0]
+
+    def save(self, records):
+        results = self.request("POST", "rpc/ms_arsiv_grup_kaydet", data={"p_records":records})
+        if not isinstance(results,list) or len(results)!=len(records):
+            raise ValueError("Eksik kayıt yanıtı")
+        for result, record in zip(results,records):
+            if (result.get("external_id")!=record["p_kimlik"] or result.get("kaynak")!=record["p_kaynak"]
+                or result.get("islem") not in ("YENI_BELGE","MEVCUT_BELGE")
+                or result.get("yeni_surum") not in (0,1) or not result.get("belge_id")):
+                raise ValueError("Kayıt yanıtı doğrulanmadı")
+        return results
+
+
+def select_windows(rows, mode, limit, today):
+    closed = today.replace(day=1).isoformat()
+    if mode == "pilot":
+        by_key = {(r["source_code"],r["month_start"]):r for r in rows}
+        selected = [by_key[k] for k in PILOT]
+    else:
+        selected = rows
+    return [r for r in selected if r["month_start"] < closed and
+            r["status"] in ("pending","retry") and r["attempts"]<MAX_ATTEMPTS][:limit]
+
+
+def scan_month(browser,index,year,month, *, run=run_with_retry):
+    path, field = SOURCES[index]
+    first, after = month_window(year,month)
+    details, hits = [], []
+    def walk(lo,hi):
+        def operation(page,index,path,field,year,month):
+            return pilot(page,index,path,field,year,month,collect=True,target=(lo,hi),max_pages=7)
+        try:
+            info, records = run(browser,operation,index,path,field,year,month)
+        except WindowCapacityError:
+            days=(hi-lo).days
+            if days<2:
+                raise ValueError("Tek günlük pencere kapasitesi aşıldı; manuel kontrol")
+            mid=lo+(hi-lo)//2
+            walk(lo,mid)
+            walk(mid,hi)
+            return
+        if info["durum"] not in ("TAMAMLANDI","BOS_DOGRULANDI") or info["hedef_ay"]!=len(records):
+            raise ValueError("Eksik alt pencere")
+        details.append({"from":lo.isoformat(),"until":hi.isoformat(),**info})
+        hits.extend(records)
+    walk(first,after)
+    records=[payload(index,h,year,month) for h in hits]
+    if len({r["p_kimlik"] for r in records})!=len(records) or len({r["p_url"] for r in records})!=len(records):
+        raise ValueError("Ay boyunca yinelenen kimlik veya URL")
+    return details,records
+
+
+def chunks(records):
+    batch=[]
+    for record in records:
+        if len(json.dumps({"p_records":[record]},ensure_ascii=False).encode()) > MAX_BYTES:
+            raise ValueError("Tek belge aktarım boyutunu aşıyor")
+        candidate=batch+[record]
+        if batch and (len(candidate)>20 or len(json.dumps({"p_records":candidate},ensure_ascii=False).encode())>MAX_BYTES):
+            yield batch
+            batch=[record]
+        else:
+            batch=candidate
+    if batch:
+        yield batch
+
+
+def now():
+    return datetime.now(ZONE).isoformat()
+
+
+def process(api,browser,row, *, scan=scan_month):
+    key=f'{row["source_code"]} {row["month_start"]}'
+    attempts=row["attempts"]+1
+    # Record the attempt before contacting the source; an interrupted run can restart safely.
+    row=api.patch(row,status="retry",attempts=attempts,checked_at=now(),last_error=None,
+                  total_records=None,saved_records=0,new_versions=0,scan_details=[])
+    saved=versions=0
+    try:
+        day=date.fromisoformat(row["month_start"])
+        details,records=scan(browser,INDEX[row["source_code"]],day.year,day.month)
+        batches=list(chunks(records)) # validate every payload before the first write
+        api.patch(row,total_records=len(records),scan_details=details)
+        for batch in batches:
+            results=api.save(batch)
+            saved+=len(results)
+            versions+=sum(r["yeni_surum"] for r in results)
+            api.patch(row,saved_records=saved,new_versions=versions,checked_at=now())
+        api.patch(row,status="completed" if records else "empty",checked_at=now(),last_error=None,
+                  total_records=len(records),saved_records=saved,new_versions=versions,scan_details=details)
+        print(f"ARSIV_OK: {key} kayit={saved} yeni_surum={versions}",flush=True)
+    except Exception as exc:
+        # Only known transient failures are eligible for a later retry. Never log raw
+        # database responses, page text, keys, or request objects.
+        retryable=isinstance(exc,SearchTransientError) or isinstance(exc,ApiFailure) and (
+            exc.status is None or exc.status in TRANSIENT)
+        reason=type(exc).__name__
+        if isinstance(exc,ApiFailure):
+            reason+=f" HTTP {exc.status}" if exc.status else " transport"
+        elif re.search(r"HTTP (401|403|429)",str(exc)):
+            reason+=" "+re.search(r"HTTP (401|403|429)",str(exc))[0]
+        status="retry" if retryable and attempts<MAX_ATTEMPTS else "review"
+        api.patch(row,status=status,last_error=reason,checked_at=now())
+        print(f"ARSIV_HATA: {key} {status} {reason}",flush=True)
+        raise RuntimeError(f"{key}: {reason}; durum={status}") from None
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode",choices=("pilot","next"),default="pilot")
+    parser.add_argument("--limit",type=int,choices=(1,2,3,4),default=2)
+    args=parser.parse_args()
+    api=Api(os.environ.get("SUPABASE_URL",""),os.environ.get("SUPABASE_SECRET_KEY",""))
+    windows=select_windows(api.windows(),args.mode,args.limit,datetime.now(ZONE).date())
+    print(f"ARSIV_KUYRUK: secilen={len(windows)} mod={args.mode}",flush=True)
+    if not windows:
+        return
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(headless=True)
+        try:
+            for row in windows:
+                process(api,browser,row)
+                time.sleep(2)
+        finally:
+            browser.close()
+
+
+if __name__=="__main__":
+    main()

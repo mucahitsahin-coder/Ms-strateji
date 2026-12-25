@@ -13,6 +13,22 @@ on:
         type: boolean
         default: false
 
+      arsiv_toplu:
+        description: 'Kontrollu toplu arsiv (Supabase yazimi)'
+        type: boolean
+        default: false
+      aktarim_modu:
+        description: 'pilot: iki test penceresi; next: siradaki aylar'
+        type: choice
+        options:
+          - pilot
+          - next
+        default: pilot
+
+concurrency:
+  group: ms-strateji-ibb-archive
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -29,7 +45,7 @@ jobs:
 
       - name: Playwright kurulumu
         run: |
-          pip install playwright
+          pip install playwright==1.62.0
           playwright install --with-deps chromium
 
       - uses: actions/checkout@v6
@@ -40,7 +56,7 @@ jobs:
         run: python -m unittest discover -s tests
 
       - name: İBB tarih filtrelerini doğrula
-        if: ${{ !inputs.arsiv_pilot && !inputs.arsiv_onhazirlik }}
+        if: ${{ !inputs.arsiv_pilot && !inputs.arsiv_onhazirlik && !inputs.arsiv_toplu }}
         run: python scripts/ibb_tarih_filtre.py
 
       - name: Arşiv pilotu (52/A)
@@ -67,3 +83,12 @@ jobs:
           path: arsiv-hazirlik/
           if-no-files-found: warn
           retention-days: 7
+
+
+      - name: Kontrollu toplu arsiv aktarimi (52/B)
+        if: inputs.arsiv_toplu
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          ARSIV_MODU: ${{ inputs.aktarim_modu }}
+        run: python -m scripts.ibb_arsiv_bulk --mode "$ARSIV_MODU" --limit 2

@@ -320,8 +320,8 @@ def initial_search(page, index, path, field, year, month):
         trace.report(year, month, phase, result)
 
 
-def diagnose(page, index, path, field, year, month):
-    first, after = month_window(year, month)
+def diagnose(page, index, path, field, year, month, *, target=None):
+    first, after = target or month_window(year, month)
     initial_search(page, index, path, field, year, month)
     page.get_by_text("DETAY", exact=True).first.wait_for(timeout=30000)
     panel = page.get_by_role("button", name="Filtreleri Göster", exact=True)

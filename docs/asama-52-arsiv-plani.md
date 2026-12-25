@@ -73,3 +73,24 @@ Bu belge bir plan olup otomatik taramayı veya Supabase yazımını başlatmaz.
 
 Aşama 52/A için ayrı pilot workflow ve testler; 52/B ancak pilot sonuçları
 ve kullanıcı onayıyla. Ana dalda bu belge dışında otomatik arşiv etkinleştirilmez.
+
+## 52/B toplu aktarım motoru (25 Aralık 2026)
+
+- SQL: `sql/asama_52b_arsiv_kuyrugu.sql` — 192 pencere, RLS ve yalnız
+  service_role erişimli grup yazma fonksiyonu.
+- Worker: `scripts/ibb_arsiv_bulk.py`, GitHub workflow:
+  `ibb-tarih-filtre-teshis.yml`, `arsiv_toplu=true`.
+- `pilot` iki Haziran 2019 penceresini; `next` bekleyen en yakın iki kapalı
+  ay/kaynak penceresini seçer. Aralık 2026 ancak ay bittikten sonra seçilir.
+- Yedi sayfayı aşan pencere iki tarih parçasına bölünür; tam gün sınırında
+  kapasite veya doğrulama sorunu incelemeye bırakılır. Bütün hedef ay
+  doğrulanmadan hiçbir belge yazılmaz.
+- 20 kayıt/1,5 MB sınırına göre atomik gruplar; mevcut kayıt fonksiyonu ve hash
+  doğrulaması. Kısmi aktarım tekrar başlatıldığında aynı belgeler güvenle
+  işlenebilir; tamamlanmış aylar atlanır. Her ayın sayacı ve durum bilgisi
+  kuyrukta tutulur. Yeni sürüm sayısı o çalışmadaki teyit edilen eklemelerdir.
+- Ağ geçici hataları sınırlı tekrar; yetki, kota veya veri tutarlılığı hatasında
+  güvenli duruş. Manuel kontrol kayıtları otomatik olarak yeniden başlatılmaz.
+- Gündemler yalnız üstveri ve ek referanslarıyla envantere girer. PDF bağlantısı
+  çözümleme ve OCR ayrı aşamadır. Mevcut dönem sonradan kaynak güncellenirse
+  ayrı güncelleme taraması gerekir. Otomatik zamanlama henüz etkin değil.
