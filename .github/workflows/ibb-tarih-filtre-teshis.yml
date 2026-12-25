@@ -20,11 +20,12 @@ on:
         type: boolean
         default: false
       aktarim_modu:
-        description: 'pilot: iki test penceresi; next: siradaki aylar'
+        description: 'pilot: iki test penceresi; next: siradaki aylar; diagnose: Kasim karar kontrolu (yazmadan)'
         type: choice
         options:
           - pilot
           - next
+          - diagnose
         default: pilot
 
 concurrency:
@@ -87,8 +88,12 @@ jobs:
           retention-days: 7
 
 
+      - name: Karar kayitlarini yazmadan teshis et
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.arsiv_toplu && inputs.aktarim_modu == 'diagnose' }}
+        run: python -m scripts.ibb_arsiv_bulk --mode diagnose
+
       - name: Kontrollu toplu arsiv aktarimi (52/B)
-        if: ${{ github.event_name == 'schedule' || inputs.arsiv_toplu }}
+        if: ${{ github.event_name == 'schedule' || (inputs.arsiv_toplu && inputs.aktarim_modu != 'diagnose') }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
