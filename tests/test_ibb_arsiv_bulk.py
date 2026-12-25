@@ -5,13 +5,13 @@ from urllib.error import HTTPError
 from unittest.mock import Mock
 from scripts.ibb_arsiv_bulk import Api, ApiFailure, CapacityLimit, DB_SOFT_LIMIT, PROJECT_URL, chunks, process, scan_month, select_windows
 from scripts.ibb_arsiv_pilot import WindowCapacityError
-from scripts.ibb_tarih_filtre import SearchTransientError
+from scripts.ibb_tarih_filtre import SearchTransientError, ui_date_bounds
 
 class BulkTest(unittest.TestCase):
     def row(self,source="IBB-KARAR",month="2019-06-01",status="pending",attempts=0):
         return dict(source_code=source,month_start=month,status=status,attempts=attempts)
     def test_selection(self):
-        rows=[self.row(month="2026-12-01"),self.row(status="completed"),self.row("IBB-GUNDEM",attempts=3),self.row(month="2026-11-01")]
+        rows=[self.row(month="2026-12-01"),self.row(status="completed"),self.row("IBB-GUNDEM",attempts=4),self.row(month="2026-11-01")]
         self.assertEqual(select_windows(rows,"next",2,date(2026,12,25)),[rows[-1]])
     def test_pilot_selection(self):
         a,b=self.row(),self.row("IBB-GUNDEM")
@@ -27,6 +27,29 @@ class BulkTest(unittest.TestCase):
         details,records=scan_month(None,"meclis-karar",2019,6,run=fake_run)
         self.assertEqual([(d["from"],d["until"]) for d in details],[("2019-06-01","2019-06-16"),("2019-06-16","2019-07-01")])
         self.assertEqual(records,[])
+    def test_exact_partition_reconciles_parent_count(self):
+        from unittest.mock import patch
+        start,end=date(2026,10,31),date(2026,12,1)
+        with patch("scripts.ibb_arsiv_bulk.pilot") as pilot:
+            def run(_browser,operation,index,path,field,year,month):
+                return operation(None,index,path,field,year,month)
+            def fake(*args,**kw):
+                dates=kw.get("ui_dates")
+                if dates is None:
+                    raise WindowCapacityError("cap", 12, ui_date_bounds(start,end))
+                return {"durum":"BOS_DOGRULANDI","hedef_ay":0,"arayuz_toplami":6},[]
+            pilot.side_effect=fake
+            d,r=scan_month(None,"meclis-karar",2026,11,run=run)
+            self.assertEqual(len(d),2)
+            self.assertEqual(r,[])
+            self.assertEqual(sum(x["arayuz_toplami"] for x in d),12)
+            def incomplete(*args,**kw):
+                if kw.get("ui_dates") is None:
+                    raise WindowCapacityError("cap", 13, ui_date_bounds(start,end))
+                return {"durum":"BOS_DOGRULANDI","hedef_ay":0,"arayuz_toplami":6},[]
+            pilot.side_effect=incomplete
+            with self.assertRaisesRegex(ValueError,"ust toplamla"):
+                scan_month(None,"meclis-karar",2026,11,run=run)
     def test_completed_only_after_save(self):
         api=Mock()
         api.patch.side_effect=lambda row,**kw:dict(row,**kw)
@@ -44,7 +67,7 @@ class BulkTest(unittest.TestCase):
     def test_transient_reschedule(self):
         api=Mock()
         api.patch.side_effect=lambda row,**kw:dict(row,**kw)
-        for count,want in [(0,"retry"),(2,"review")]:
+        for count,want in [(0,"retry"),(3,"review")]:
             with self.assertRaises(RuntimeError):
                 process(api,None,self.row(attempts=count),scan=Mock(side_effect=SearchTransientError("timeout")))
             self.assertEqual(api.patch.call_args.kwargs["status"],want)
