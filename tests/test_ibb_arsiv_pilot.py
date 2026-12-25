@@ -41,6 +41,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(w.finish()["durum"],"BOS_DOGRULANDI")
     def test_query_match(self):
         self.assertTrue(same_query(dict(self.query,page=2),self.query,"tarih",self.bounds,2))
+        self.assertTrue(same_query(dict(self.query,page=2,attributesToHighlight=["*"]),self.query,"tarih",self.bounds,2))
         self.assertFalse(same_query(dict(self.query,page=2,q="x"),self.query,"tarih",self.bounds,2))
         self.assertFalse(same_query(dict(self.query,page=2,filter="tarih >= 1 AND tarih < 2"),self.query,"tarih",self.bounds,2))
     def test_outside_filter(self):
