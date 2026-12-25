@@ -19,6 +19,7 @@ PROJECT_URL = "https://wsmfqymouyptmvrktxgu.supabase.co"
 QUEUE = "ms_arsiv_ay_kuyrugu"
 INDEX = {v: k for k, v in SOURCE_CODES.items()}
 PILOT = (("IBB-KARAR", "2019-06-01"), ("IBB-GUNDEM", "2019-06-01"))
+REPAIR = ("IBB-KARAR", "2026-11-01")
 TRANSIENT = {408, 500, 502, 503, 504}
 TERMINAL = {"completed", "empty"}
 MAX_ATTEMPTS = 4
@@ -115,6 +116,12 @@ class Api:
 
 def select_windows(rows, mode, limit, today):
     closed = today.replace(day=1).isoformat()
+    if mode == "repair":
+        # Explicit one-off retry of the diagnosed review window only. Never reset
+        # its attempt count or select it from the scheduled queue.
+        return [r for r in rows if (r["source_code"],r["month_start"])==REPAIR
+                and r["month_start"]<closed and r["status"]=="review"
+                and r["attempts"]==MAX_ATTEMPTS][:1]
     if mode == "pilot":
         by_key = {(r["source_code"],r["month_start"]):r for r in rows}
         selected = [by_key[k] for k in PILOT]
@@ -206,14 +213,19 @@ def prepare_month(index,hits,year,month):
     by_id,by_url=defaultdict(list),defaultdict(list)
     for h in hits:
         identifier=safe_id(h.get("id"))
+        by_id[str(h.get("id"))].append(identifier)
+        # Detect address collisions even if the other record fails payload validation.
+        slug=h.get("slug")
+        if isinstance(slug,str):
+            normalized=slug.strip().strip("/")
+            if re.fullmatch(r"[a-zA-Z0-9_-]+",normalized):
+                by_url[normalized].append(identifier)
         try:
             record=payload(index,h,year,month)
         except (ValueError,TypeError,OverflowError) as exc:
             issues.append({"id":identifier,"code":PAYLOAD_CODES.get(str(exc),"PAYLOAD_BICIMI")})
             continue
         records.append(record)
-        by_id[record["p_kimlik"]].append(identifier)
-        by_url[record["p_url"].rstrip("/")].append(identifier)
     for groups,code in ((by_id,"YINELENEN_ID"),(by_url,"YINELENEN_URL")):
         for ids in groups.values():
             if len(ids)>1:
@@ -231,9 +243,12 @@ def prepare_month(index,hits,year,month):
 
 
 class MonthPreparationError(ValueError):
-    def __init__(self,total,details,issues):
+    def __init__(self,total,details,issues,records=None):
         self.total=total
-        self.details=details+[{"payload_validation":{"issue_count":len(issues),"issues":issues[:100]}}]
+        self.records=records
+        self.details=details+[{"payload_validation":{"issue_count":len(issues),
+                            "quarantined_records":None if records is None else total-len(records),
+                            "issues":issues[:100]}}]
         super().__init__("Kaynak kayitlari mutabik; payload incelemesi gerekiyor")
 
 
@@ -241,7 +256,17 @@ def scan_month(browser,index,year,month, *, run=run_with_retry):
     details,hits=collect_month(browser,index,year,month,run=run)
     records,issues=prepare_month(index,hits,year,month)
     if issues:
-        raise MonthPreparationError(len(hits),details,issues)
+        # Permit partial archival only when every excluded hit is individually
+        # identifiable, the source inventory is unique and fully reconciled, and
+        # all exclusion reasons can be preserved. Neither ambiguous URL member
+        # is written. Missing/invalid source links are never guessed.
+        ids=[safe_id(h.get("id")) for h in hits]
+        excluded={i["id"] for i in issues}
+        valid=[r for r in records if safe_id(r["p_kimlik"]) not in excluded]
+        partial=(valid if "BILINMIYOR" not in ids and len(set(ids))==len(ids)
+                 and excluded.issubset(ids) and len(issues)<=100
+                 and len(valid)+len(excluded)==len(hits) and valid else None)
+        raise MonthPreparationError(len(hits),details,issues,partial)
     return details,records
 
 
@@ -273,17 +298,29 @@ def process(api,browser,row, *, scan=scan_month):
     saved=versions=0
     try:
         day=date.fromisoformat(row["month_start"])
-        details,records=scan(browser,INDEX[row["source_code"]],day.year,day.month)
+        partial=False
+        try:
+            details,records=scan(browser,INDEX[row["source_code"]],day.year,day.month)
+            total=len(records)
+        except MonthPreparationError as exc:
+            if exc.records is None:
+                raise
+            details,records,total=exc.details,exc.records,exc.total
+            partial=True
         batches=list(chunks(records)) # validate every payload before the first write
-        api.patch(row,total_records=len(records),scan_details=details)
+        api.patch(row,total_records=total,scan_details=details)
         for batch in batches:
             results=api.save(batch)
             saved+=len(results)
             versions+=sum(r["yeni_surum"] for r in results)
             api.patch(row,saved_records=saved,new_versions=versions,checked_at=now())
-        api.patch(row,status="completed" if records else "empty",checked_at=now(),last_error=None,
-                  total_records=len(records),saved_records=saved,new_versions=versions,scan_details=details)
-        print(f"ARSIV_OK: {key} kayit={saved} yeni_surum={versions}",flush=True)
+        api.patch(row,status="review" if partial else ("completed" if records else "empty"),
+                  checked_at=now(),last_error="PAYLOAD_KONTROL" if partial else None,
+                  total_records=total,saved_records=saved,new_versions=versions,scan_details=details)
+        if partial:
+            print(f"ARSIV_KISMI: {key} kaynak={total} kayit={saved} inceleme={total-saved} yeni_surum={versions}",flush=True)
+        else:
+            print(f"ARSIV_OK: {key} kayit={saved} yeni_surum={versions}",flush=True)
     except MonthPreparationError as exc:
         api.patch(row,status="review",last_error="PAYLOAD_KONTROL",checked_at=now(),
                   total_records=exc.total,scan_details=exc.details)
@@ -311,7 +348,7 @@ def process(api,browser,row, *, scan=scan_month):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode",choices=("pilot","next","diagnose"),default="pilot")
+    parser.add_argument("--mode",choices=("pilot","next","diagnose","repair"),default="pilot")
     parser.add_argument("--limit",type=int,choices=(1,2,3,4),default=2)
     args=parser.parse_args()
     if args.mode=="diagnose":
