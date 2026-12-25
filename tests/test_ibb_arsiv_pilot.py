@@ -187,3 +187,15 @@ class ConnectionRetryTests(unittest.TestCase):
         page.expect_response.return_value.__enter__.return_value = SimpleNamespace(value=response)
         self.assertIs(wait_search_response(page, "meclis-gundem", lambda q: True, lambda: None, "test"), response)
         self.assertEqual(page.remove_listener.call_count, 2)
+
+
+class RecordExportTests(unittest.TestCase):
+    setUp = PilotTests.setUp
+    result = PilotTests.result
+    window = PilotTests.window
+    def test_export_requires_complete_window_and_excludes_buffer(self):
+        w = self.window()
+        with self.assertRaises(ValueError):
+            w.target_records()
+        w.add(self.result(2, [(3, self.lo + 1)]))
+        self.assertEqual([h["id"] for h in w.target_records()], [2, 3])
