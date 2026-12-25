@@ -1,664 +1,618 @@
 import os
-import io
-import hashlib
+import re
 import time
+import hashlib
+import subprocess
+import tempfile
 
+from pathlib import Path
 from datetime import datetime, timezone
-from urllib.parse import urlparse, quote
+from io import BytesIO
+from urllib.parse import urlsplit
 
 import requests
 from pypdf import PdfReader
 
 
-# ========================================
+# =====================================
 # MS STRATEJI
-# PDF ARSIV VE OKUMA MERKEZI
-# ========================================
+# PDF ARSIV MOTORU V3
+# =====================================
 
-SUPABASE_URL = os.getenv(
-    "SUPABASE_URL", ""
-).strip().rstrip("/")
+BASE = os.environ[
+    "SUPABASE_URL"
+].strip().rstrip("/")
 
-SUPABASE_KEY = os.getenv(
-    "SUPABASE_SECRET_KEY", ""
-).strip()
+KEY = os.environ[
+    "SUPABASE_SECRET_KEY"
+].strip()
 
-BUCKET = "pdf-archive"
+MAX = 50 * 1024 * 1024
 
-LIMIT = 2
+TABLE = "/rest/v1/pdf_archive"
 
-MAX_BYTES = 50 * 1024 * 1024
-
-MAX_RETRY = 3
-
-ALLOWED_HOSTS = {
-    "uploads.ibb.istanbul",
-    "webapi.ibb.istanbul",
-    "www.ibb.istanbul",
-    "ibb.istanbul",
-    "iett.istanbul",
-    "www.iett.istanbul",
-    "cdn.iski.istanbul",
-    "iski.istanbul",
-    "www.iski.istanbul",
-    "sayistay.gov.tr",
-    "www.sayistay.gov.tr"
-}
-
-
-# ========================================
-# BAGLANTI KONTROLLERI
-# ========================================
-
-if not SUPABASE_URL:
-    raise SystemExit(
-        "HATA: SUPABASE_URL bulunamadi."
-    )
-
-parsed_supabase = urlparse(SUPABASE_URL)
-
-if (
-    parsed_supabase.scheme != "https"
-    or not parsed_supabase.hostname
-    or not parsed_supabase.hostname.endswith(".supabase.co")
-    or parsed_supabase.username
-    or parsed_supabase.password
-    or parsed_supabase.port not in (None, 443)
-    or parsed_supabase.path
-    or parsed_supabase.query
-    or parsed_supabase.fragment
+if not KEY or not re.fullmatch(
+    r"https://[a-z0-9-]+\.supabase\.co",
+    BASE
 ):
-    raise SystemExit(
-        "HATA: SUPABASE_URL gecersiz."
-    )
-
-if not SUPABASE_KEY.startswith("sb_secret_"):
-    raise SystemExit(
-        "HATA: SUPABASE_SECRET_KEY eksik veya gecersiz."
+    raise ValueError(
+        "Supabase ayarlarini kontrol et"
     )
 
 
-HEADERS = {
-    "apikey": SUPABASE_KEY,
-    "Content-Type": "application/json"
-}
+# =====================================
+# SUPABASE BAGLANTISI
+# =====================================
 
-TABLE_URL = (
-    f"{SUPABASE_URL}/rest/v1/pdf_archive"
-)
+def db(method, path, **kw):
 
-STORAGE_URL = (
-    f"{SUPABASE_URL}/storage/v1/object"
-)
+    headers = {
+        "apikey": KEY,
+        **kw.pop("headers", {})
+    }
 
+    r = requests.request(
 
-# ========================================
-# YARDIMCI FONKSIYONLAR
-# ========================================
+        method,
 
-def now():
-    return datetime.now(
-        timezone.utc
-    ).isoformat()
+        BASE + path,
 
+        headers=headers,
 
-def check_response(response, operation):
+        timeout=(20, 120),
 
-    if not 200 <= response.status_code < 300:
+        allow_redirects=False,
+
+        **kw
+    )
+
+    if not 200 <= r.status_code < 300:
 
         raise RuntimeError(
-            f"{operation}: HTTP {response.status_code}"
+            f"Supabase HTTP {r.status_code}"
         )
 
-
-def update_record(record_id, data):
-
-    response = requests.patch(
-        TABLE_URL,
-        headers={
-            **HEADERS,
-            "Prefer": "return=representation"
-        },
-        params={
-            "id": f"eq.{record_id}",
-            "select": "id"
-        },
-        json=data,
-        timeout=45,
-        allow_redirects=False
-    )
-
-    check_response(
-        response,
-        "Veritabani guncelleme"
-    )
-
-    if len(response.json()) != 1:
-
-        raise RuntimeError(
-            "Kayit guncellenemedi."
-        )
+    return r
 
 
-# ========================================
-# PDF KUYRUGUNU OKU
-# ========================================
+# =====================================
+# AKILLI BELGE KUYRUGU
+# =====================================
 
-def get_pending():
+def queue():
 
-    response = requests.get(
-        TABLE_URL,
-        headers=HEADERS,
-        params={
-            "select": (
-                "id,document_id,source_code,"
-                "pdf_url,retry_count,status"
+    rows = []
+
+    for state in ("pending", "failed"):
+
+        if len(rows) == 2:
+            break
+
+        q = {
+
+            "select":
+                "id,pdf_url,status,retry_count",
+
+            "status": "eq." + state,
+
+            "source_code": "eq.IBB-GUNDEM",
+
+            "order": (
+                "retry_count.asc,"
+                "created_at.asc,id.asc"
             ),
-            "status": "in.(pending,failed)",
-            "retry_count": f"lt.{MAX_RETRY}",
-            "order": "retry_count.asc,created_at.asc,id.asc",
-            "limit": LIMIT
-        },
-        timeout=45,
-        allow_redirects=False
+
+            "limit": 2 - len(rows)
+        }
+
+        if state == "failed":
+
+            q["retry_count"] = "lt.3"
+
+        rows.extend(
+
+            db(
+                "GET",
+                TABLE,
+                params=q
+            ).json()
+
+        )
+
+    return rows
+
+
+# =====================================
+# KAYIT GUNCELLEME
+# =====================================
+
+def save(row, values):
+
+    n = row["retry_count"]
+
+    q = {
+
+        "id": "eq." + row["id"],
+
+        "status": "eq." + row["status"],
+
+        "retry_count": (
+            "is.null"
+            if n is None
+            else f"eq.{n}"
+        ),
+
+        "select": "id"
+    }
+
+    r = db(
+
+        "PATCH",
+
+        TABLE,
+
+        params=q,
+
+        json=values,
+
+        headers={
+            "Prefer": "return=representation"
+        }
     )
 
-    check_response(
-        response,
-        "PDF kuyrugu okuma"
-    )
+    if len(r.json()) != 1:
 
-    return response.json()
+        raise RuntimeError(
+            "Kayit baska islemde degisti"
+        )
 
 
-# ========================================
-# PDF DOSYASINI INDIR
-# ========================================
+# =====================================
+# PDF INDIRME
+# =====================================
 
-def download_pdf(url):
+def download(url):
 
-    parsed = urlparse(url)
+    if not re.fullmatch(
 
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname not in ALLOWED_HOSTS
-        or parsed.username
-        or parsed.password
-        or parsed.port not in (None, 443)
+        r"https://uploads\.ibb\.istanbul/"
+        r"uploads/[A-Za-z0-9_.%-]+\.pdf",
+
+        url,
+
+        re.I
     ):
 
         raise ValueError(
-            "Izin verilmeyen PDF adresi."
+            "Beklenmeyen PDF adresi"
         )
 
-    for attempt in range(1, 3):
+    for i in range(2):
 
         try:
 
+            print(
+                "Indirme denemesi:",
+                i + 1,
+                flush=True
+            )
+
             with requests.get(
+
                 url,
-                headers={
-                    "User-Agent":
-                        "MS-STRATEJI-Arsiv/1.0",
-                    "Accept": "application/pdf"
-                },
+
                 stream=True,
-                timeout=(20, 90),
+
+                timeout=(30, 90),
+
                 allow_redirects=False
-            ) as response:
 
-                if response.status_code != 200:
+            ) as r:
 
-                    raise RuntimeError(
-                        f"PDF indirme HTTP "
-                        f"{response.status_code}"
-                    )
-
-                data = bytearray()
-
-                for chunk in response.iter_content(
-                    chunk_size=65536
+                if (
+                    r.status_code in
+                    (500, 502, 503, 504)
+                    and i == 0
                 ):
 
-                    if chunk:
-                        data.extend(chunk)
-
-                    if len(data) > MAX_BYTES:
-
-                        raise ValueError(
-                            "PDF 50 MB sinirini asti."
-                        )
-
-                if not data.startswith(b"%PDF-"):
-
-                    raise ValueError(
-                        "Indirilen dosya PDF degil."
+                    print(
+                        "Gecici HTTP hatasi",
+                        r.status_code
                     )
 
-                return bytes(data)
+                elif r.status_code != 200:
+
+                    raise ValueError(
+                        f"PDF HTTP {r.status_code}"
+                    )
+
+                else:
+
+                    buf = bytearray()
+
+                    for part in r.iter_content(
+                        65536
+                    ):
+
+                        buf.extend(part)
+
+                        if len(buf) > MAX:
+
+                            raise ValueError(
+                                "PDF 50 MB ustunde"
+                            )
+
+                    return bytes(buf)
 
         except (
-            requests.exceptions.Timeout,
-            requests.exceptions.ConnectionError
-        ):
 
-            if attempt == 2:
+            requests.Timeout,
+
+            requests.ConnectionError,
+
+            requests.exceptions.ChunkedEncodingError
+
+        ) as exc:
+
+            if isinstance(
+                exc,
+                requests.exceptions.SSLError
+            ):
                 raise
 
             print(
-                "Baglanti tekrar deneniyor."
+
+                "Baglanti hatasi:",
+
+                type(exc).__name__,
+
+                flush=True
             )
 
-            time.sleep(5)
+        time.sleep(5 * (i + 1))
 
 
-# ========================================
-# SUPABASE STORAGE YUKLEME
-# ========================================
-
-def upload_pdf(path, data):
-
-    encoded_path = quote(
-        path,
-        safe="/"
-    )
-
-    response = requests.post(
-        f"{STORAGE_URL}/{BUCKET}/{encoded_path}",
-        headers={
-            "apikey": SUPABASE_KEY,
-            "Content-Type": "application/pdf",
-            "x-upsert": "true"
-        },
-        data=data,
-        timeout=180,
-        allow_redirects=False
-    )
-
-    check_response(
-        response,
-        "Storage yukleme"
-    )
-
-
-# ========================================
-# PDF METIN OKUMA MOTORU
-# ========================================
-
-def extract_pdf(data):
-
-    reader = PdfReader(
-        io.BytesIO(data),
-        strict=False
-    )
-
-    if reader.is_encrypted:
-
-        if not reader.decrypt(""):
-
-            raise ValueError(
-                "Parola korumali PDF."
-            )
-
-    pages = []
-
-    total_pages = len(reader.pages)
-
-    if total_pages == 0:
-
-        raise ValueError(
-            "PDF sayfasi bulunamadi."
-        )
+    # ALTERNATIF INDIRME
 
     print(
-        f"Toplam sayfa: {total_pages}"
+        "Son deneme: cURL",
+        flush=True
     )
 
-    for number, page in enumerate(
-        reader.pages, 1
-    ):
+    with tempfile.TemporaryDirectory() as tmp:
 
-        try:
+        f = Path(tmp) / "doc.pdf"
 
-            text = page.extract_text() or ""
+        r = subprocess.run(
 
-            text = text.replace(
-                "\x00", ""
-            ).strip()
+            [
+                "curl",
 
-            pages.append({
-                "page": number,
-                "text": text,
-                "characters": len(text),
-                "ocr_required": len(text) < 30
-            })
+                "-q",
 
-        except Exception:
+                "-sS",
 
-            pages.append({
-                "page": number,
-                "text": "",
-                "characters": 0,
-                "ocr_required": True
-            })
+                "--connect-timeout",
+                "40",
 
-    full_text = "\n\n".join(
-        f"SAYFA {page['page']}\n{page['text']}"
-        for page in pages
-    )
+                "--max-time",
+                "150",
 
-    ocr_pages = sum(
-        1 for page in pages
-        if page["ocr_required"]
-    )
+                "--max-filesize",
+                str(MAX),
 
-    return (
-        pages,
-        full_text,
-        ocr_pages
-    )
+                "-o",
+                str(f),
+
+                "-w",
+                "%{http_code}",
+
+                url
+            ],
+
+            capture_output=True,
+
+            text=True,
+
+            timeout=160,
+
+            env={
+                "PATH": os.environ["PATH"]
+            }
+        )
+
+        if r.returncode or r.stdout != "200":
+
+            raise ValueError(
+
+                f"curl {r.returncode}, "
+                f"HTTP {r.stdout}"
+            )
+
+        if f.stat().st_size > MAX:
+
+            raise ValueError(
+                "PDF 50 MB ustunde"
+            )
+
+        return f.read_bytes()
 
 
-# ========================================
-# BELGE ISLEME MERKEZI
-# ========================================
+# =====================================
+# PDF OKUMA VE ARSIVLEME
+# =====================================
 
-def process_document(record):
+def process(row):
 
-    record_id = record["id"]
-
-    stage = "baslangic"
+    step = "PDF indirme"
 
     try:
 
-        print(
-            "Belge isleme basladi:",
-            record_id
-        )
+        raw = download(row["pdf_url"])
 
-        update_record(
-            record_id,
-            {
-                "status": "processing",
-                "error_message": None
-            }
-        )
-
-        stage = "PDF indirme"
-
-        data = download_pdf(
-            record["pdf_url"]
-        )
-
-        print(
-            "Indirilen boyut:",
-            len(data),
-            "bayt"
-        )
-
-        stage = "SHA256"
-
-        sha256 = hashlib.sha256(
-            data
-        ).hexdigest()
-
-        file_name = urlparse(
-            record["pdf_url"]
-        ).path.split("/")[-1]
-
-        source_code = record["source_code"]
-
-        if source_code not in {
-            "IBB-GUNDEM",
-            "IBB-KARAR",
-            "IETT-RAPOR",
-            "ISKI-RAPOR",
-            "SAYISTAY",
-            "DENETIM-KOMISYONU",
-            "FAALIYET-RAPORLARI",
-            "ISTIRAK-RAPORLARI"
-        }:
+        if not raw.startswith(b"%PDF-"):
 
             raise ValueError(
-                "Taninmayan kaynak kodu."
+                "PDF imzasi yok"
             )
 
-        path = (
-            f"{source_code}/{sha256}.pdf"
-        )
-
-        stage = "Storage"
-
-        upload_pdf(
-            path,
-            data
-        )
-
         print(
-            "PDF depolama basarili."
+            "PDF indirildi:",
+            len(raw),
+            "byte"
         )
 
-        stage = "Indirme kaydi"
+        now = datetime.now(
+            timezone.utc
+        ).isoformat()
 
-        update_record(
-            record_id,
-            {
-                "file_name": file_name,
-                "storage_path": path,
-                "sha256": sha256,
-                "byte_count": len(data),
-                "downloaded_at": now(),
-                "status": "downloaded"
-            }
+        step = "PDF okuma"
+
+        pages = []
+
+        reader = PdfReader(
+            BytesIO(raw)
         )
 
-        stage = "PDF okuma"
-
-        pages, text, ocr_pages = extract_pdf(
-            data
-        )
-
-        status = (
-            "ocr_required"
-            if ocr_pages > 0
-            else "extracted"
-        )
-
-        stage = "Metin kaydi"
-
-        update_record(
-            record_id,
-            {
-                "page_count": len(pages),
-                "content_text": text,
-                "page_contents": pages,
-                "status": status,
-                "extracted_at": now(),
-                "error_message": None
-            }
-        )
-
-        print(
-            "BELGE BASARILI"
-        )
-
-        print(
-            "Sayfa:", len(pages)
-        )
-
-        print(
-            "Karakter:", len(text)
-        )
-
-        print(
-            "OCR ihtiyaci:", ocr_pages
-        )
-
-        print(
-            "Durum:", status
-        )
-
-        return {
-            "success": True,
-            "status": status,
-            "pages": len(pages),
-            "characters": len(text),
-            "bytes": len(data),
-            "ocr_pages": ocr_pages
-        }
-
-    except Exception as error:
-
-        message = (
-            f"{stage} | "
-            f"{type(error).__name__}"
-        )
-
-        if isinstance(
-            error,
-            RuntimeError
+        for i, page in enumerate(
+            reader.pages, 1
         ):
 
-            message += (
-                " | " + str(error)[:150]
+            text = (
+                page.extract_text() or ""
+            ).replace("\x00", "").strip()
+
+            pages.append({
+
+                "page": i,
+
+                "text": text,
+
+                "characters": len(text),
+
+                "ocr_required": len(text) < 30
+
+            })
+
+        if not pages:
+
+            raise ValueError(
+                "Sayfa bulunamadi"
             )
 
         print(
-            "HATA:", message
+            "Toplam sayfa:",
+            len(pages)
         )
+
+        sha = hashlib.sha256(
+            raw
+        ).hexdigest()
+
+        path = (
+            "IBB-GUNDEM/"
+            + sha
+            + ".pdf"
+        )
+
+        step = "Storage"
+
+        db(
+
+            "POST",
+
+            "/storage/v1/object/pdf-archive/"
+            + path,
+
+            data=raw,
+
+            headers={
+
+                "Content-Type":
+                    "application/pdf",
+
+                "x-upsert": "true"
+            }
+        )
+
+        print("Arsiv kaydi basarili")
+
+        values = {
+
+            "file_name": Path(
+                urlsplit(
+                    row["pdf_url"]
+                ).path
+            ).name,
+
+            "storage_path": path,
+
+            "sha256": sha,
+
+            "byte_count": len(raw),
+
+            "page_count": len(pages),
+
+            "page_contents": pages,
+
+            "downloaded_at": now,
+
+            "error_message": None,
+
+            "extracted_at": datetime.now(
+                timezone.utc
+            ).isoformat(),
+
+            "content_text": "\n\n".join(
+
+                f"SAYFA {p['page']}\n{p['text']}"
+
+                for p in pages
+            ),
+
+            "status": (
+
+                "ocr_required"
+
+                if any(
+                    p["ocr_required"]
+                    for p in pages
+                )
+
+                else "extracted"
+            )
+        }
+
+    except Exception as exc:
+
+        reason = (
+
+            str(exc)[:120]
+
+            if type(exc) in (
+                ValueError,
+                RuntimeError
+            )
+
+            else type(exc).__name__
+        )
+
+        msg = step + " | " + reason
+
+        print(row["id"], msg)
+
+        save(row, {
+
+            "status": "failed",
+
+            "retry_count":
+                (row["retry_count"] or 0) + 1,
+
+            "error_message": msg
+
+        })
+
+        return False
+
+    save(row, values)
+
+    print(
+
+        row["id"],
+
+        values["status"],
+
+        len(pages),
+
+        "sayfa"
+    )
+
+    return True
+
+
+# =====================================
+# ANA CALISMA MOTORU
+# =====================================
+
+if __name__ == "__main__":
+
+    print("MS STRATEJI PDF ARSIV V3")
+
+    rows = queue()
+
+    print(
+        "Secilen belge:",
+        len(rows)
+    )
+
+    ok = 0
+
+    for row in rows:
 
         try:
 
-            update_record(
-                record_id,
-                {
-                    "status": "failed",
-                    "retry_count": (
-                        record.get(
-                            "retry_count", 0
-                        ) + 1
-                    ),
-                    "error_message": message
-                }
+            print(
+
+                "Belge isleniyor:",
+
+                row["id"],
+
+                flush=True
             )
 
-        except Exception:
+            ok += int(process(row))
+
+        except Exception as exc:
 
             print(
-                "Hata kaydi veritabanina yazilamadi."
+
+                row["id"],
+
+                "Kayit hatasi",
+
+                type(exc).__name__
             )
 
-        return {
-            "success": False,
-            "status": "failed",
-            "error": message
-        }
+    print("Secilen:", len(rows))
 
+    print("Basarili:", ok)
 
-# ========================================
-# ANA YONETIM MERKEZI
-# ========================================
+    print("Hatali:", len(rows) - ok)
 
-def main():
-
-    print("=" * 50)
-    print("MS STRATEJI")
-    print("PDF ARSIV VE OKUMA MERKEZI")
-    print("=" * 50)
-
-    print(
-        "Supabase ayarlari bulundu."
-    )
-
-    records = get_pending()
-
-    print(
-        "Veritabani baglantisi basarili."
-    )
-
-    print(
-        "Islenecek PDF:",
-        len(records)
-    )
-
-    success = 0
-    failed = 0
-    total_pages = 0
-    total_characters = 0
-    total_bytes = 0
-    total_ocr = 0
-
-    details = []
-
-    for record in records:
-
-        result = process_document(
-            record
-        )
-
-        if result["success"]:
-
-            success += 1
-
-            total_pages += result["pages"]
-
-            total_characters += result[
-                "characters"
-            ]
-
-            total_bytes += result["bytes"]
-
-            total_ocr += result["ocr_pages"]
-
-            details.append(
-                f"- {record['source_code']} | "
-                f"{result['status']} | "
-                f"{result['pages']} sayfa"
-            )
-
-        else:
-
-            failed += 1
-
-            details.append(
-                f"- {record['source_code']} | "
-                f"HATA: {result['error']}"
-            )
-
-    summary = (
-        "# MS STRATEJI PDF Arsiv Raporu\n\n"
-        f"- Islenen PDF: {len(records)}\n"
-        f"- Basarili: {success}\n"
-        f"- Hatali: {failed}\n"
-        f"- Toplam sayfa: {total_pages}\n"
-        f"- Toplam karakter: {total_characters}\n"
-        f"- Toplam boyut: "
-        f"{total_bytes / 1048576:.2f} MB\n"
-        f"- OCR gereken sayfa: {total_ocr}\n\n"
-        "## Belge sonuclari\n\n"
-        + "\n".join(details)
-        + "\n"
-    )
-
-    print(summary)
-
-    summary_path = os.getenv(
+    summary = os.getenv(
         "GITHUB_STEP_SUMMARY"
     )
 
-    if summary_path:
+    if summary:
 
         with open(
-            summary_path,
+
+            summary,
+
             "a",
+
             encoding="utf-8"
-        ) as file:
 
-            file.write(summary)
+        ) as f:
 
-    if failed:
+            f.write(
+                "# MS STRATEJI PDF ARSIV V3\n\n"
+            )
+
+            f.write(
+                f"- Secilen belge: {len(rows)}\n"
+            )
+
+            f.write(
+                f"- Basarili: {ok}\n"
+            )
+
+            f.write(
+                f"- Hatali: {len(rows)-ok}\n"
+            )
+
+    if ok != len(rows):
+
         raise SystemExit(1)
 
-
-if __name__ == "__main__":
-    main()
+    print("ISLEM TAMAMLANDI")
