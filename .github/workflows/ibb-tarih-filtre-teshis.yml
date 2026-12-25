@@ -1,0 +1,256 @@
+
+name: MS STRATEJI IBB Tarih Filtre Teshis
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tarih-filtre-teshis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Python kurulumu
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Playwright kurulumu
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: IBB tarih filtrelerini incele
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          from playwright.sync_api import sync_playwright
+
+          SOURCES = {
+              "IBB-KARAR": (
+                  "https://www.ibb.istanbul/ibb/"
+                  "buyuksehir-belediye-meclisi/"
+                  "meclis-kararlari-ve-karar-ozetleri/"
+              ),
+              "IBB-GUNDEM": (
+                  "https://www.ibb.istanbul/ibb/"
+                  "buyuksehir-belediye-meclisi/"
+                  "meclis-gundemi-ve-komisyon-raporlari/"
+              ),
+          }
+
+          def dump(value):
+              print(json.dumps(
+                  value,
+                  ensure_ascii=False,
+                  indent=2
+              ))
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(
+                  headless=True
+              )
+
+              for source, url in SOURCES.items():
+
+                  print("\n" + "=" * 70)
+                  print("KAYNAK:", source)
+                  print("=" * 70)
+
+                  context = browser.new_context(
+                      locale="tr-TR",
+                      timezone_id="Europe/Istanbul",
+                      viewport={
+                          "width": 1440,
+                          "height": 1000
+                      }
+                  )
+
+                  page = context.new_page()
+                  captured = []
+
+                  def capture(response):
+                      try:
+                          if (
+                              response.url ==
+                              "https://search.ibb.istanbul/multi-search"
+                              and response.status == 200
+                          ):
+                              data = response.json()
+
+                              for result in data.get(
+                                  "results", []
+                              ):
+                                  captured.append({
+                                      "index": result.get(
+                                          "indexUid"
+                                      ),
+                                      "totalHits": result.get(
+                                          "totalHits"
+                                      ),
+                                      "totalPages": result.get(
+                                          "totalPages"
+                                      ),
+                                      "page": result.get(
+                                          "page"
+                                      ),
+                                      "hits": len(
+                                          result.get(
+                                              "hits", []
+                                          )
+                                      )
+                                  })
+                      except Exception as exc:
+                          print(
+                              "YANIT OKUMA HATASI:",
+                              str(exc)
+                          )
+
+                  page.on("response", capture)
+
+                  try:
+                      page.goto(
+                          url,
+                          wait_until="domcontentloaded",
+                          timeout=90000
+                      )
+
+                      page.get_by_text(
+                          "DETAY",
+                          exact=True
+                      ).first.wait_for(
+                          timeout=45000
+                      )
+
+                      page.wait_for_timeout(2500)
+
+                      print("\nSAYFA BASLIGI:")
+                      print(page.title())
+
+                      print("\nFORM ALANLARI:")
+
+                      fields = page.locator(
+                          "input, select, textarea"
+                      ).evaluate_all("""
+                          els => els
+                          .filter(e => e.getClientRects().length)
+                          .map(e => ({
+                              tag: e.tagName,
+                              type: e.type,
+                              id: e.id,
+                              name: e.name,
+                              placeholder:
+                                  e.getAttribute('placeholder'),
+                              ariaLabel:
+                                  e.getAttribute('aria-label'),
+                              value: e.value,
+                              readonly: e.readOnly,
+                              disabled: e.disabled,
+                              html: e.outerHTML.slice(0, 1500)
+                          }))
+                      """)
+
+                      dump(fields)
+
+                      print("\nTARIH VE FILTRE KONTROLLERI:")
+
+                      controls = page.locator(
+                          "button, a, label, [role=button]"
+                      ).evaluate_all("""
+                          els => els
+                          .filter(e => e.getClientRects().length)
+                          .filter(e => {
+                              const s = [
+                                  e.innerText,
+                                  e.getAttribute('title'),
+                                  e.getAttribute('aria-label')
+                              ].join(' ');
+
+                              return /tarih|filtre|takvim|yıl|başlangıç|bitiş/i.test(s);
+                          })
+                          .map(e => ({
+                              text: e.innerText,
+                              title:
+                                  e.getAttribute('title'),
+                              ariaLabel:
+                                  e.getAttribute('aria-label'),
+                              html: e.outerHTML.slice(0, 1500)
+                          }))
+                          .slice(0, 40)
+                      """)
+
+                      dump(controls)
+
+                      print("\nTARIH SECICI ADAYLARI:")
+
+                      date_fields = page.locator(
+                          "input[type=date], "
+                          "input[placeholder*='Tarih'], "
+                          "input[placeholder*='tarih'], "
+                          "[aria-label*='Tarih']"
+                      )
+
+                      print(
+                          "ADAY SAYISI:",
+                          date_fields.count()
+                      )
+
+                      for field in date_fields.all():
+                          if field.is_visible():
+                              print(
+                                  "ADAY:",
+                                  field.evaluate(
+                                      "e => e.outerHTML"
+                                  )[:2000]
+                              )
+
+                              field.click(timeout=5000)
+                              page.wait_for_timeout(1000)
+
+                              print("\nACILAN TAKVIM:")
+
+                              calendar = page.locator(
+                                  "[role=dialog], "
+                                  "[role=grid], "
+                                  "[class*='calendar'], "
+                                  "[class*='datepicker'], "
+                                  "[class*='flatpickr'], "
+                                  "[class*='rdp']"
+                              ).evaluate_all("""
+                                  els => els
+                                  .filter(e =>
+                                      e.getClientRects().length
+                                  )
+                                  .slice(0, 15)
+                                  .map(e => ({
+                                      text:
+                                          e.innerText.slice(0, 2500),
+                                      html:
+                                          e.outerHTML.slice(0, 3500)
+                                  }))
+                              """)
+
+                              dump(calendar)
+                              page.keyboard.press("Escape")
+                              break
+
+                      print("\nARAMA YANIT OZETLERI:")
+                      dump(captured)
+
+                  except Exception as exc:
+                      print(
+                          "TESHIS HATASI:",
+                          str(exc)
+                      )
+
+                  finally:
+                      context.close()
+
+              browser.close()
+
+          print("\nTARIH FILTRE TESHISI TAMAMLANDI")
+          PY
