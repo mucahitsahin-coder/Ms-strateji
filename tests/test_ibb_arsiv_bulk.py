@@ -16,6 +16,48 @@ class BulkTest(unittest.TestCase):
     def test_pilot_selection(self):
         a,b=self.row(),self.row("IBB-GUNDEM")
         self.assertEqual(select_windows([b,a],"pilot",2,date(2026,12,25)),[a,b])
+    def test_repair_only_diagnosed_window_and_once(self):
+        rows=[self.row(month="2026-11-01",status="review",attempts=4),
+              self.row(month="2026-10-01",status="review",attempts=4),
+              self.row("IBB-GUNDEM",month="2026-11-01",status="review",attempts=4),
+              self.row(month="2026-11-01",status="review",attempts=5)]
+        self.assertEqual(select_windows(rows,"repair",2,date(2026,12,25)),rows[:1])
+        self.assertEqual(select_windows(rows,"next",2,date(2026,12,25)),[])
+    def test_partial_archives_only_good_records_and_preserves_source_count(self):
+        from unittest.mock import patch
+        from scripts.ibb_tarih_filtre import midnight_ms
+        h=dict(id=1,slug="ornek",tarih=midnight_ms(date(2026,11,12)),
+               ozet="Örnek",detay="<p>"+"Karar metni "*10+"</p>")
+        hits=[h,dict(h,id=31858,slug=None)]
+        api=Mock(); api.patch.side_effect=lambda row,**kw:dict(row,**kw)
+        api.save.return_value=[{"yeni_surum":1}]
+        with patch("scripts.ibb_arsiv_bulk.collect_month",return_value=([{"durum":"TAMAMLANDI"}],hits)):
+            process(api,None,self.row(month="2026-11-01",status="review",attempts=4))
+        self.assertEqual([r["p_kimlik"] for r in api.save.call_args.args[0]],["1"])
+        result=api.patch.call_args.kwargs
+        self.assertEqual((result["status"],result["total_records"],result["saved_records"]),("review",2,1))
+        self.assertEqual(result["scan_details"][-1]["payload_validation"]["issues"],[{"id":"31858","code":"KIMLIK_VEYA_SLUG"}])
+    def test_partial_quarantines_both_url_members_even_when_one_invalid(self):
+        from unittest.mock import patch
+        from scripts.ibb_tarih_filtre import midnight_ms
+        h=dict(id=1,slug="ornek",tarih=midnight_ms(date(2026,11,12)),
+               ozet="Örnek",detay="<p>"+"Karar metni "*10+"</p>")
+        hits=[h,dict(h,id=2,detay=None),dict(h,id=3,slug="other")]
+        with patch("scripts.ibb_arsiv_bulk.collect_month",return_value=([],hits)):
+            with self.assertRaises(MonthPreparationError) as err:
+                scan_month(None,"meclis-karar",2026,11)
+        self.assertEqual([r["p_kimlik"] for r in err.exception.records],["3"])
+        self.assertEqual(err.exception.total,3)
+    def test_duplicate_identity_or_unknown_id_blocks_partial_archive(self):
+        from unittest.mock import patch
+        from scripts.ibb_tarih_filtre import midnight_ms
+        h=dict(id=1,slug="ornek",tarih=midnight_ms(date(2026,11,12)),
+               ozet="Örnek",detay="<p>"+"Karar metni "*10+"</p>")
+        for bad in (dict(h,slug="other"),dict(h,id="nonnumeric",slug=None)):
+            with patch("scripts.ibb_arsiv_bulk.collect_month",return_value=([],[h,bad,dict(h,id=3,slug="third")])):
+                with self.assertRaises(MonthPreparationError) as err:
+                    scan_month(None,"meclis-karar",2026,11)
+                self.assertIsNone(err.exception.records)
     def test_chunks(self):
         self.assertEqual([len(x) for x in chunks([{"p_kimlik":str(i)} for i in range(43)])],[20,20,3])
     def test_split(self):
