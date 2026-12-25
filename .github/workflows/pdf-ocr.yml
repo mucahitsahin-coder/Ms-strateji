@@ -14,6 +14,7 @@ on:
           - IETT-RAPOR
           - ISKI-RAPOR
           - ISKI-SP-RAPOR
+          - SAYISTAY-RAPOR
       page_limit:
         description: Islenecek sayfa sayisi
         required: true
