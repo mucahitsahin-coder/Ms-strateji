@@ -35,11 +35,15 @@ def same_query(q, original, field, bounds, page_no):
     }
 
 
+class WindowCapacityError(ValueError):
+    """Too many pages for a verified public UI window."""
+
+
 class Window:
-    def __init__(self, index, field, year, month, bounds, first_result):
+    def __init__(self, index, field, year, month, bounds, first_result, *, target=None, max_pages=49):
         self.index, self.field, self.year, self.month = index, field, year, month
         self.bounds = bounds
-        first, after = month_window(year, month)
+        first, after = target or month_window(year, month)
         self.target = midnight_ms(first), midnight_ms(after)
         self.total = first_result["totalHits"]
         self.pages = first_result["totalPages"]
@@ -47,8 +51,8 @@ class Window:
         self.next_page = 1
         self.ids = {}
         self.records = {}
-        if self.total >= CAP or self.pages >= 50:
-            raise ValueError("Kapasite siniri: alt pencere ile kontrol gerekli")
+        if self.total >= CAP or self.pages > max_pages:
+            raise WindowCapacityError("Kapasite siniri: alt pencere ile kontrol gerekli")
         self.add(first_result)
 
     def add(self, result):
@@ -113,9 +117,10 @@ def read_page(page, index, field, query, bounds, page_no):
     return results[0]
 
 
-def pilot(page, index, path, field, year, month, *, collect=False):
-    query, result, bounds = diagnose(page, index, path, field, year, month)
-    window = Window(index, field, year, month, bounds, result)
+def pilot(page, index, path, field, year, month, *, collect=False, target=None, max_pages=49):
+    options = {"target": target} if target else {}
+    query, result, bounds = diagnose(page, index, path, field, year, month, **options)
+    window = Window(index, field, year, month, bounds, result, target=target, max_pages=max_pages)
     first_ids = dict(window.ids)
     # The UI was observed to drop the filter after a pagination click.
     # Reopen the ordinary public form for each target page, validate its
@@ -123,7 +128,7 @@ def pilot(page, index, path, field, year, month, *, collect=False):
     for page_no in range(2, window.pages + 1):
         next_page = page.context.new_page()
         try:
-            fresh_q, fresh_result, fresh_bounds = diagnose(next_page,index,path,field,year,month)
+            fresh_q, fresh_result, fresh_bounds = diagnose(next_page,index,path,field,year,month, **options)
             if (fresh_bounds != bounds or
                 not same_query(fresh_q, query, field, bounds, 1) or
                 (fresh_result["totalHits"],fresh_result["totalPages"],fresh_result["hitsPerPage"])
