@@ -37,6 +37,9 @@ def same_query(q, original, field, bounds, page_no):
 
 class WindowCapacityError(ValueError):
     """Too many pages for a verified public UI window."""
+    def __init__(self,message,total=None,bounds=None):
+        super().__init__(message)
+        self.total,self.bounds=total,bounds
 
 
 class Window:
@@ -52,7 +55,7 @@ class Window:
         self.ids = {}
         self.records = {}
         if self.total >= CAP or self.pages > max_pages:
-            raise WindowCapacityError("Kapasite siniri: alt pencere ile kontrol gerekli")
+            raise WindowCapacityError("Kapasite siniri: alt pencere ile kontrol gerekli", self.total, self.bounds)
         self.add(first_result)
 
     def add(self, result):
@@ -88,24 +91,15 @@ class Window:
         }
 
 
-def wait_visible_result(page, result):
-    # Network response can arrive before the search component has painted the new page.
-    # Confirm a public detail link from that response is actually visible.
-    if not result["hits"]:
-        return
-    slug = result["hits"][0].get("slug")
-    if not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", slug):
-        raise ValueError("Sonuc baglantisi dogrulanamadi")
-    page.locator(f'a[href$="/{slug}"]:visible, a[href$="/{slug}/"]:visible').first.wait_for(
-        timeout=15000
+def page_button(page, page_no):
+    return page.locator("a:visible, button:visible").filter(
+        has_text=re.compile(rf"^\s*{page_no}\s*$")
     )
 
 
 def read_page(page, index, field, query, bounds, page_no):
     # Click the public pagination control; never replay the request/credentials.
-    locator = page.locator("a:visible, button:visible").filter(
-        has_text=re.compile(rf"^\s*{page_no}\s*$")
-    )
+    locator = page_button(page, page_no)
     expect(locator).to_have_count(1, timeout=15000)
     response = wait_search_response(
         page, index, lambda q: same_query(q, query, field, bounds, page_no),
@@ -117,8 +111,32 @@ def read_page(page, index, field, query, bounds, page_no):
     return results[0]
 
 
-def pilot(page, index, path, field, year, month, *, collect=False, target=None, max_pages=49):
+def navigate_page(page, index, field, query, bounds, page_no, window):
+    """Reach a distant visible page by validated forward UI hops."""
+    current = 1
+    while current < page_no:
+        reachable = next((n for n in range(page_no,current,-1)
+                          if page_button(page,n).count()==1), None)
+        if reachable is None:
+            raise ValueError("Hedef sayfaya ilerleme kontrolu bulunamadi")
+        result = read_page(page,index,field,query,bounds,reachable)
+        if (result.get("totalHits"),result.get("totalPages"),result.get("hitsPerPage")) != (
+                window.total,window.pages,window.per_page):
+            raise ValueError("Ileri sayfalama toplami degisti")
+        validate_result(result,index,field,bounds,reachable)
+        current = reachable
+        # The captured response already verifies source, filter, page and counts.
+        # A detail href is presentation-only; it can be absent when a UI result
+        # is rendered differently. For further clicks explicitly wait for the
+        # next numbered control rather than for a document link.
+        if current < page_no:
+            expect(page_button(page, current + 1)).to_have_count(1, timeout=15000)
+    return result
+
+
+def pilot(page, index, path, field, year, month, *, collect=False, target=None, max_pages=49, ui_dates=None):
     options = {"target": target} if target else {}
+    if ui_dates: options["ui_dates"] = ui_dates
     query, result, bounds = diagnose(page, index, path, field, year, month, **options)
     window = Window(index, field, year, month, bounds, result, target=target, max_pages=max_pages)
     first_ids = dict(window.ids)
@@ -135,8 +153,7 @@ def pilot(page, index, path, field, year, month, *, collect=False, target=None, 
                 != (window.total,window.pages,window.per_page) or
                 {str(h["id"]):h[field] for h in fresh_result["hits"]} != first_ids):
                 raise ValueError("Sayfalar arasinda ilk sayfa veya filtre degisti")
-            wait_visible_result(next_page, fresh_result)
-            result = read_page(next_page,index,field,fresh_q,bounds,page_no)
+            result = navigate_page(next_page,index,field,fresh_q,bounds,page_no,window)
             window.add(result)
             print(f"SAYFA_OK: {index} {year}-{month:02d} {page_no}/{window.pages}", flush=True)
         finally:

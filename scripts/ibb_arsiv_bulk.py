@@ -1,6 +1,7 @@
 """Controlled monthly archive writer. No model calls; no agenda PDF downloads."""
 import argparse
-from datetime import date, datetime
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta
 import json
 import os
 import re
@@ -12,16 +13,22 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from playwright.sync_api import sync_playwright
 from scripts.ibb_arsiv_payload import payload, SOURCE_CODES
 from scripts.ibb_arsiv_pilot import pilot, WindowCapacityError
-from scripts.ibb_tarih_filtre import SOURCES, ZONE, month_window, run_with_retry, SearchTransientError
+from scripts.ibb_tarih_filtre import SOURCES, ZONE, month_window, run_with_retry, SearchTransientError, ui_date_bounds
 
 PROJECT_URL = "https://wsmfqymouyptmvrktxgu.supabase.co"
 QUEUE = "ms_arsiv_ay_kuyrugu"
 INDEX = {v: k for k, v in SOURCE_CODES.items()}
 PILOT = (("IBB-KARAR", "2019-06-01"), ("IBB-GUNDEM", "2019-06-01"))
+REPAIR = ("IBB-KARAR", "2026-11-01")
 TRANSIENT = {408, 500, 502, 503, 504}
 TERMINAL = {"completed", "empty"}
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 4
 MAX_BYTES = 1_500_000
+DB_SOFT_LIMIT = 350 * 1024 * 1024
+
+
+class CapacityLimit(RuntimeError):
+    pass
 
 
 class ApiFailure(RuntimeError):
@@ -86,7 +93,16 @@ class Api:
             raise ValueError("Kuyruk güncellemesi doğrulanmadı")
         return output[0]
 
+    def check_capacity(self):
+        size = self.request("POST", "rpc/ms_arsiv_kapasite", data={})
+        if type(size) is not int or size < 0:
+            raise ValueError("Veritabani boyutu dogrulanamadi")
+        if size >= DB_SOFT_LIMIT:
+            raise CapacityLimit("Veritabani koruma sinirina ulasildi (350 MiB)")
+        return size
+
     def save(self, records):
+        self.check_capacity()
         results = self.request("POST", "rpc/ms_arsiv_grup_kaydet", data={"p_records":records})
         if not isinstance(results,list) or len(results)!=len(records):
             raise ValueError("Eksik kayıt yanıtı")
@@ -100,6 +116,12 @@ class Api:
 
 def select_windows(rows, mode, limit, today):
     closed = today.replace(day=1).isoformat()
+    if mode == "repair":
+        # Explicit one-off retry of the diagnosed review window only. Never reset
+        # its attempt count or select it from the scheduled queue.
+        return [r for r in rows if (r["source_code"],r["month_start"])==REPAIR
+                and r["month_start"]<closed and r["status"]=="review"
+                and r["attempts"]==MAX_ATTEMPTS][:1]
     if mode == "pilot":
         by_key = {(r["source_code"],r["month_start"]):r for r in rows}
         selected = [by_key[k] for k in PILOT]
@@ -109,19 +131,51 @@ def select_windows(rows, mode, limit, today):
             r["status"] in ("pending","retry") and r["attempts"]<MAX_ATTEMPTS][:limit]
 
 
-def scan_month(browser,index,year,month, *, run=run_with_retry):
+def collect_month(browser,index,year,month, *, run=run_with_retry):
     path, field = SOURCES[index]
     first, after = month_window(year,month)
     details, hits = [], []
+    def exact_partition(lo,hi,parent_total):
+        # Partition observed inclusive UTC-midnight ranges into disjoint chunks.
+        # Calendar dates alone leave time gaps: accept the split only when the
+        # fully verified child counts equal the original parent count.
+        if lo>=hi or parent_total>=1000:
+            raise WindowCapacityError("Tek tarih veya kaynak sayim siniri; manuel kontrol")
+        mid=lo+(hi-lo)//2
+        count=exact_walk(lo,mid)+exact_walk(mid+timedelta(days=1),hi)
+        if count!=parent_total:
+            raise ValueError("Alt UTC araliklari ust toplamla eslesmedi; eksik olabilecek belge")
+        print(f"ARALIK_UYUMLU: {lo} / {hi} toplam={count}",flush=True)
+        return count
+    def exact_walk(lo,hi):
+        def operation(page,index,path,field,year,month):
+            return pilot(page,index,path,field,year,month,collect=True,target=(first,after),
+                         ui_dates=(lo,hi),max_pages=7)
+        try:
+            info,records=run(browser,operation,index,path,field,year,month)
+        except WindowCapacityError as exc:
+            if exc.bounds!=ui_date_bounds(lo,hi) or type(exc.total) is not int:
+                raise
+            return exact_partition(lo,hi,exc.total)
+        if info["durum"] not in ("TAMAMLANDI","BOS_DOGRULANDI") or info["hedef_ay"]!=len(records):
+            raise ValueError("Eksik UTC alt penceresi")
+        details.append({"ui_from":lo.isoformat(),"ui_to":hi.isoformat(),**info})
+        hits.extend(records)
+        return info["arayuz_toplami"]
     def walk(lo,hi):
         def operation(page,index,path,field,year,month):
             return pilot(page,index,path,field,year,month,collect=True,target=(lo,hi),max_pages=7)
         try:
             info, records = run(browser,operation,index,path,field,year,month)
-        except WindowCapacityError:
+        except WindowCapacityError as exc:
+            left=lo-timedelta(days=1)
+            if index=="meclis-karar" and (lo,hi)==(first,after) and (
+                    exc.bounds==ui_date_bounds(left,hi) and type(exc.total) is int and exc.total<1000):
+                exact_partition(left,hi,exc.total)
+                return
             days=(hi-lo).days
             if days<2:
-                raise ValueError("Tek günlük pencere kapasitesi aşıldı; manuel kontrol")
+                raise WindowCapacityError("Tek günlük pencere kapasitesi aşıldı; manuel kontrol")
             mid=lo+(hi-lo)//2
             walk(lo,mid)
             walk(mid,hi)
@@ -131,9 +185,88 @@ def scan_month(browser,index,year,month, *, run=run_with_retry):
         details.append({"from":lo.isoformat(),"until":hi.isoformat(),**info})
         hits.extend(records)
     walk(first,after)
-    records=[payload(index,h,year,month) for h in hits]
-    if len({r["p_kimlik"] for r in records})!=len(records) or len({r["p_url"] for r in records})!=len(records):
-        raise ValueError("Ay boyunca yinelenen kimlik veya URL")
+    return details,hits
+
+
+# Only fixed, application-generated error descriptions and numeric source IDs
+# are permitted in logs/queue diagnostics. Never log raw response or content.
+PAYLOAD_CODES = {
+    "Hedef ay dışında belge": "TARIH_UYUSMAZLIGI",
+    "Eksik kaynak kimliği veya slug": "KIMLIK_VEYA_SLUG",
+    "Kaynak kimliği çakışması": "KAYNAK_KIMLIGI_CAKISMASI",
+    "Belge başlığı yok": "BASLIK_EKSIK",
+    "Belge metni yok": "METIN_EKSIK",
+    "Karar metni eksik; ayrıntı sayfası kontrolü gerekli": "METIN_COK_KISA",
+    "Geçersiz kaynak zaman damgası": "ZAMAN_DAMGASI",
+    "Geçersiz metaveri": "METAVERI",
+    "Gündem dosya metaverisi geçersiz": "DOSYA_METAVERI",
+}
+
+
+def safe_id(value):
+    value=str(value)
+    return value if re.fullmatch(r"[0-9]{1,20}",value) else "BILINMIYOR"
+
+
+def prepare_month(index,hits,year,month):
+    records,issues=[],[]
+    by_id,by_url=defaultdict(list),defaultdict(list)
+    for h in hits:
+        identifier=safe_id(h.get("id"))
+        by_id[str(h.get("id"))].append(identifier)
+        # Detect address collisions even if the other record fails payload validation.
+        slug=h.get("slug")
+        if isinstance(slug,str):
+            normalized=slug.strip().strip("/")
+            if re.fullmatch(r"[a-zA-Z0-9_-]+",normalized):
+                by_url[normalized].append(identifier)
+        try:
+            record=payload(index,h,year,month)
+        except (ValueError,TypeError,OverflowError) as exc:
+            issues.append({"id":identifier,"code":PAYLOAD_CODES.get(str(exc),"PAYLOAD_BICIMI")})
+            continue
+        records.append(record)
+    for groups,code in ((by_id,"YINELENEN_ID"),(by_url,"YINELENEN_URL")):
+        for ids in groups.values():
+            if len(ids)>1:
+                for identifier in ids:
+                    issues.append({"id":identifier,"code":code})
+    for r in records:
+        if len(json.dumps({"p_records":[r]},ensure_ascii=False).encode())>MAX_BYTES:
+            issues.append({"id":safe_id(r["p_kimlik"]),"code":"BELGE_BOYUTU"})
+    summary=Counter(i["code"] for i in issues)
+    print(f"PAYLOAD_OZET: kaynak={index} ay={year}-{month:02d} toplam={len(hits)} "
+          f"hazir={len(records)} sorun={len(issues)} nedenler={json.dumps(summary,sort_keys=True)}",flush=True)
+    for issue in issues[:100]:
+        print(f"PAYLOAD_KONTROL: id={issue['id']} neden={issue['code']}",flush=True)
+    return records,issues
+
+
+class MonthPreparationError(ValueError):
+    def __init__(self,total,details,issues,records=None):
+        self.total=total
+        self.records=records
+        self.details=details+[{"payload_validation":{"issue_count":len(issues),
+                            "quarantined_records":None if records is None else total-len(records),
+                            "issues":issues[:100]}}]
+        super().__init__("Kaynak kayitlari mutabik; payload incelemesi gerekiyor")
+
+
+def scan_month(browser,index,year,month, *, run=run_with_retry):
+    details,hits=collect_month(browser,index,year,month,run=run)
+    records,issues=prepare_month(index,hits,year,month)
+    if issues:
+        # Permit partial archival only when every excluded hit is individually
+        # identifiable, the source inventory is unique and fully reconciled, and
+        # all exclusion reasons can be preserved. Neither ambiguous URL member
+        # is written. Missing/invalid source links are never guessed.
+        ids=[safe_id(h.get("id")) for h in hits]
+        excluded={i["id"] for i in issues}
+        valid=[r for r in records if safe_id(r["p_kimlik"]) not in excluded]
+        partial=(valid if "BILINMIYOR" not in ids and len(set(ids))==len(ids)
+                 and excluded.issubset(ids) and len(issues)<=100
+                 and len(valid)+len(excluded)==len(hits) and valid else None)
+        raise MonthPreparationError(len(hits),details,issues,partial)
     return details,records
 
 
@@ -165,17 +298,38 @@ def process(api,browser,row, *, scan=scan_month):
     saved=versions=0
     try:
         day=date.fromisoformat(row["month_start"])
-        details,records=scan(browser,INDEX[row["source_code"]],day.year,day.month)
+        partial=False
+        try:
+            details,records=scan(browser,INDEX[row["source_code"]],day.year,day.month)
+            total=len(records)
+        except MonthPreparationError as exc:
+            if exc.records is None:
+                raise
+            details,records,total=exc.details,exc.records,exc.total
+            partial=True
         batches=list(chunks(records)) # validate every payload before the first write
-        api.patch(row,total_records=len(records),scan_details=details)
+        api.patch(row,total_records=total,scan_details=details)
         for batch in batches:
             results=api.save(batch)
             saved+=len(results)
             versions+=sum(r["yeni_surum"] for r in results)
             api.patch(row,saved_records=saved,new_versions=versions,checked_at=now())
-        api.patch(row,status="completed" if records else "empty",checked_at=now(),last_error=None,
-                  total_records=len(records),saved_records=saved,new_versions=versions,scan_details=details)
-        print(f"ARSIV_OK: {key} kayit={saved} yeni_surum={versions}",flush=True)
+        api.patch(row,status="review" if partial else ("completed" if records else "empty"),
+                  checked_at=now(),last_error="PAYLOAD_KONTROL" if partial else None,
+                  total_records=total,saved_records=saved,new_versions=versions,scan_details=details)
+        if partial:
+            print(f"ARSIV_KISMI: {key} kaynak={total} kayit={saved} inceleme={total-saved} yeni_surum={versions}",flush=True)
+        else:
+            print(f"ARSIV_OK: {key} kayit={saved} yeni_surum={versions}",flush=True)
+    except MonthPreparationError as exc:
+        api.patch(row,status="review",last_error="PAYLOAD_KONTROL",checked_at=now(),
+                  total_records=exc.total,scan_details=exc.details)
+        print(f"ARSIV_HATA: {key} review PAYLOAD_KONTROL",flush=True)
+        raise RuntimeError(f"{key}: PAYLOAD_KONTROL; durum=review") from None
+    except CapacityLimit:
+        api.patch(row,status="retry",attempts=attempts-1,last_error="CapacityLimit",checked_at=now())
+        print(f"ARSIV_DURDU: {key} veritabani kapasite korumasi",flush=True)
+        raise
     except Exception as exc:
         # Only known transient failures are eligible for a later retry. Never log raw
         # database responses, page text, keys, or request objects.
@@ -194,14 +348,26 @@ def process(api,browser,row, *, scan=scan_month):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode",choices=("pilot","next"),default="pilot")
+    parser.add_argument("--mode",choices=("pilot","next","diagnose","repair"),default="pilot")
     parser.add_argument("--limit",type=int,choices=(1,2,3,4),default=2)
     args=parser.parse_args()
+    if args.mode=="diagnose":
+        # Read-only targeted check; does not initialize database access.
+        with sync_playwright() as pw:
+            browser=pw.chromium.launch(headless=True)
+            try:
+                details,hits=collect_month(browser,"meclis-karar",2026,11)
+                records,issues=prepare_month("meclis-karar",hits,2026,11)
+                print(f"TESHIS_TAMAM: kaynak={len(hits)} hazir={len(records)} sorun={len(issues)}",flush=True)
+            finally:
+                browser.close()
+        return
     api=Api(os.environ.get("SUPABASE_URL",""),os.environ.get("SUPABASE_SECRET_KEY",""))
     windows=select_windows(api.windows(),args.mode,args.limit,datetime.now(ZONE).date())
     print(f"ARSIV_KUYRUK: secilen={len(windows)} mod={args.mode}",flush=True)
     if not windows:
         return
+    print(f"ARSIV_KAPASITE: {api.check_capacity()} byte",flush=True)
     with sync_playwright() as pw:
         browser=pw.chromium.launch(headless=True)
         try:

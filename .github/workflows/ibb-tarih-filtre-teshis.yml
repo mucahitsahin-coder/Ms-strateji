@@ -2,6 +2,8 @@
 name: MS STRATEJI IBB Tarih Filtre Teshis
 
 on:
+  schedule:
+    - cron: '17 2 * * *'  # 05:17 Europe/Istanbul
   workflow_dispatch:
     inputs:
       arsiv_pilot:
@@ -18,11 +20,13 @@ on:
         type: boolean
         default: false
       aktarim_modu:
-        description: 'pilot: iki test penceresi; next: siradaki aylar'
+        description: 'pilot: iki test penceresi; next: siradaki aylar; diagnose: yazmadan kontrol; repair: Kasim kararlarini kontrollu aktar'
         type: choice
         options:
           - pilot
           - next
+          - diagnose
+          - repair
         default: pilot
 
 concurrency:
@@ -56,7 +60,7 @@ jobs:
         run: python -m unittest discover -s tests
 
       - name: İBB tarih filtrelerini doğrula
-        if: ${{ !inputs.arsiv_pilot && !inputs.arsiv_onhazirlik && !inputs.arsiv_toplu }}
+        if: ${{ github.event_name == 'workflow_dispatch' && !inputs.arsiv_pilot && !inputs.arsiv_onhazirlik && !inputs.arsiv_toplu }}
         run: python scripts/ibb_tarih_filtre.py
 
       - name: Arşiv pilotu (52/A)
@@ -85,10 +89,14 @@ jobs:
           retention-days: 7
 
 
+      - name: Karar kayitlarini yazmadan teshis et
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.arsiv_toplu && inputs.aktarim_modu == 'diagnose' }}
+        run: python -m scripts.ibb_arsiv_bulk --mode diagnose
+
       - name: Kontrollu toplu arsiv aktarimi (52/B)
-        if: inputs.arsiv_toplu
+        if: ${{ github.event_name == 'schedule' || (inputs.arsiv_toplu && inputs.aktarim_modu != 'diagnose') }}
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          ARSIV_MODU: ${{ inputs.aktarim_modu }}
+          ARSIV_MODU: ${{ github.event_name == 'schedule' && 'next' || inputs.aktarim_modu }}
         run: python -m scripts.ibb_arsiv_bulk --mode "$ARSIV_MODU" --limit 2

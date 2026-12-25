@@ -72,7 +72,7 @@ Bu belge bir plan olup otomatik taramayı veya Supabase yazımını başlatmaz.
 ## Sonraki aşama
 
 Aşama 52/A için ayrı pilot workflow ve testler; 52/B ancak pilot sonuçları
-ve kullanıcı onayıyla. Ana dalda bu belge dışında otomatik arşiv etkinleştirilmez.
+ve kullanıcı onayıyla. Ana dalda zamanlama ancak canlı aktarım ve kota denetiminden sonra etkinleştirilir.
 
 ## 52/B toplu aktarım motoru (25 Aralık 2026)
 
@@ -82,8 +82,9 @@ ve kullanıcı onayıyla. Ana dalda bu belge dışında otomatik arşiv etkinle�
   `ibb-tarih-filtre-teshis.yml`, `arsiv_toplu=true`.
 - `pilot` iki Haziran 2019 penceresini; `next` bekleyen en yakın iki kapalı
   ay/kaynak penceresini seçer. Aralık 2026 ancak ay bittikten sonra seçilir.
-- Yedi sayfayı aşan pencere iki tarih parçasına bölünür; tam gün sınırında
-  kapasite veya doğrulama sorunu incelemeye bırakılır. Bütün hedef ay
+- Yedi sayfayı aşan pencere iki tarih parçasına bölünür; tek günde
+  gerekirse 49 sayfaya kadar doğrulanmış ileri arayüz adımları kullanılır.
+  Kalan kapasite veya doğrulama sorunu incelemeye bırakılır. Bütün hedef ay
   doğrulanmadan hiçbir belge yazılmaz.
 - 20 kayıt/1,5 MB sınırına göre atomik gruplar; mevcut kayıt fonksiyonu ve hash
   doğrulaması. Kısmi aktarım tekrar başlatıldığında aynı belgeler güvenle
@@ -93,4 +94,30 @@ ve kullanıcı onayıyla. Ana dalda bu belge dışında otomatik arşiv etkinle�
   güvenli duruş. Manuel kontrol kayıtları otomatik olarak yeniden başlatılmaz.
 - Gündemler yalnız üstveri ve ek referanslarıyla envantere girer. PDF bağlantısı
   çözümleme ve OCR ayrı aşamadır. Mevcut dönem sonradan kaynak güncellenirse
-  ayrı güncelleme taraması gerekir. Otomatik zamanlama henüz etkin değil.
+  ayrı güncelleme taraması gerekir. Planlı çalışma ana dalda günlük 05:17 İstanbul saati (02:17 UTC), iki
+  pencere ile sınırlıdır. 350 MiB DB koruma eşiği sunucu boyutunun
+  kontrolüyle uygulanır; bu tam bir Supabase faturalama ölçümü değildir.
+  GitHub harcama limiti $0 olarak doğrulandı. Yeni tarih ve PDF iş akışları
+  ayrı aşamalardır.
+
+### Yoğun karar pencereleri
+Yedi sayfadan büyük karar aylarında, arayüzün gösterdiği UTC tarih sınırları
+ayrık küçük aralıklara bölünür. Alt aralıkların doğrulanmış toplamı üst
+aralığın gösterdiği toplamla birebir eşleşmedikçe yazım yapılmaz. Tarih
+seçicisinin tek gün veya farklı saatlerdeki kayıtları eksik döndürdüğü
+durumlarda bu mutabakat zorunludur. Kapasite ve doğrulama hatası incelemede
+kalır; dört kuyruk denemesinden sonra otomatik yeniden deneme olmaz.
+
+### Belge bazlı kontrollü ayırma (26 Aralık 2026)
+Salt okunur teşhis #20: Kasım 2026 kararlarının 173 kaynak kaydı mutabık;
+172 payload hazırlandı, 31858 kaynak kimliğinin bağlantı/slug doğrulaması
+başarısız oldu. Eksik adres tahmin edilmez. Tam kaynak envanteri doğrulandıktan
+sonra benzersiz, sayısal kimliklerle izlenebilen hatalı kayıtlar ayrılır;
+URL çakışmasının her iki tarafı da ayrılır. İnceleme listesi eksiksiz
+saklanabiliyor ve kalan + ayrılan = kaynak toplamı ise kalanlar atomik
+gruplarla yazılır. Ay durumu `review` olarak kalır; doğrulanmış toplam ile
+kaydedilen sayı ayrı tutulur. Belirsiz kimlik veya yinelenen kayıt varsa
+kısmi aktarım yapılmaz. `repair` yalnız Kasım 2026 karar penceresini ve dört
+denemeden sonraki tek manuel yeniden çalıştırmayı seçer; zamanlanmış `next`
+modu inceleme durumundaki pencereye dokunmaz. Diğer pencerelerin taraması
+ayrı devam edebilir. Başarısız servis/kapasite kontrolünde aktarım durur.
