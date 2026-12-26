@@ -138,8 +138,11 @@ class Probe(unittest.TestCase):
             print('GET',url,len(data),h.get_content_type())
             if 'robots.txt' not in url:
                 t=data.decode(errors='replace')
-                print("PATHS",re.findall('(?:href|src)="([^"?]+)"',t)[:40])
-                print("WHY",re.findall(r'<(?:main|article|section|script|button|div)[^>]{0,155}>',t)[:36])
+                for path in set(re.findall('(?:href|src)="(/_nuxt/static/[0-9]+/[a-z0-9-]+/(?:payload|state).js)"',t)):
+                    q=k.urljoin(url,path)
+                    b,_=s.read_public(opener,q,1000000,*args[1:])
+                    b=b.decode()
+                    print('WHY',path,len(b),list(dict.fromkeys(re.findall(r'([A-Za-z]+):',b)))[:75],sorted(map(len,re.findall(r'"[^"]+"',b)),reverse=True)[:8])
                 print('JS', '__NEXT_DATA__' in t,'__NUXT' in t,'<main' in t)
             return data,h
         with patch.object(k,'read_public',probe):
