@@ -12,7 +12,7 @@ on:
         type: choice
         required: true
         default: IST-001
-        options: [IST-001, IST-002, IST-003, IST-004, IST-005, IST-006]
+        options: [IST-001, IST-002, IST-003, IST-004, IST-005, IST-006, IST-003-006]
   schedule:
     - cron: '43 10 * * *' # 13:43 Istanbul; five pages/day
 permissions:
@@ -23,7 +23,7 @@ concurrency:
 jobs:
   scan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
@@ -40,4 +40,13 @@ jobs:
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           ISTIRAK_GROUP: ${{ inputs.group || '' }}
           PYTHONUNBUFFERED: "1"
-        run: python -m scripts.istirak_scan
+        run: |
+          if [ "$ISTIRAK_GROUP" = "IST-003-006" ]; then
+            failed=0
+            for group in IST-003 IST-004 IST-005 IST-006; do
+              echo "PILOT: $group"
+              timeout 240s env ISTIRAK_GROUP="$group" python -m scripts.istirak_scan || failed=1
+            done
+            exit "$failed"
+          fi
+          timeout 240s python -m scripts.istirak_scan
