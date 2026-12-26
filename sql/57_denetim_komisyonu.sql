@@ -41,9 +41,9 @@ with docs as (
 select 'DEN-001'::text as agent_code,document_id,source_code,document_url,document_date,title,
   evidence_type,evidence_id,evidence_sha256,page_number,evidence_url,
   substring(regexp_replace(evidence_text,'[[:space:]]+',' ','g')
-    from '(?i).{0,100}denet[iıİI]m[[:space:][:punct:]]+kom[iıİI]syon.{0,180}') as evidence_excerpt,
+    from '(?i).{0,100}denet[iıİI]̇?m[[:space:][:punct:]]+kom[iıİI]̇?syon.{0,180}') as evidence_excerpt,
   'INSAN_KONTROLU_BEKLIYOR'::text as review_status
 from candidates
-where translate(lower(evidence_text),'ıİ','ii') ~ 'denetim[[:space:][:punct:]]+komisyon';
+where replace(lower(translate(evidence_text,'İIı','iii')),chr(775),'') ~ 'denetim[[:space:][:punct:]]+komisyon';
 revoke all on public.ms_denetim_komisyonu_adaylari from public, anon, authenticated;
 grant select on public.ms_denetim_komisyonu_adaylari to service_role;
