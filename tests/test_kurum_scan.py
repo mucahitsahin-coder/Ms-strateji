@@ -121,3 +121,27 @@ class NetworkTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     s.fetch_page(url,op,lambda _:None)
                 self.assertEqual(op.open.call_count,2)
+
+class Probe(unittest.TestCase):
+    def test_sample(self):
+        import re
+        from scripts import kurum_scan as k, istirak_scan as s
+        from urllib.parse import urlsplit
+        from unittest.mock import patch
+        def probe(opener,url,*args):
+            try:
+                data,h=s.read_public(opener,url,*args)
+            except k.HTTPError as e:
+                p=urlsplit((e.headers or {}).get('Location',''))
+                print('MOVE',url,e.code,p.scheme,p.hostname if p.hostname in k.HOSTS else 'other',p.path==urlsplit(url).path+'/',bool(p.fragment))
+                raise
+            print('GET',url,len(data),h.get_content_type())
+            if 'robots.txt' not in url:
+                t=data.decode(errors='replace')
+                print('PATHS', [p for p in dict.fromkeys(re.findall('href="(/[a-z0-9/-]+)"',t)) if any(w in p for w in ('gorev','genel-sekreter','hakkimizda','iletisim','hamidiye'))][:15])
+                print('JS', '__NEXT_DATA__' in t,'__NUXT' in t,'<main' in t)
+            return data,h
+        with patch.object(k,'read_public',probe):
+            for x in ['www.ibb.istanbul/genel-sekreterlik','www.ibb.istanbul/genel-sekreterlik/','ibb.istanbul/hamidiye-su-as/']:
+                try: print('LEN',len(k.fetch_page('https://'+x)))
+                except Exception as e: print('STOP',s.reason(e))
