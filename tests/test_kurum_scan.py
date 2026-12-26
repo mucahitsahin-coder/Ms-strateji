@@ -138,14 +138,10 @@ class Probe(unittest.TestCase):
             print('GET',url,len(data),h.get_content_type())
             if 'robots.txt' not in url:
                 t=data.decode(errors='replace')
-                for path in set(re.findall('(?:href|src)="(/_nuxt/static/[0-9]+/[a-z0-9-]+/(?:payload|state).js)"',t)):
-                    q=k.urljoin(url,path)
-                    b,_=s.read_public(opener,q,1000000,*args[1:])
-                    b=b.decode()
-                    print('WHY',path,len(b),list(dict.fromkeys(re.findall(r'([A-Za-z]+):',b)))[:75],sorted(map(len,re.findall(r'"[^"]+"',b)),reverse=True)[:8])
+                print('WHY',re.findall('<title[^>]*>(.*?)</title>',t),re.findall('parent-slug="(.*?)"',t), re.findall('href="(#[a-z-]+)"',t))
                 print('JS', '__NEXT_DATA__' in t,'__NUXT' in t,'<main' in t)
             return data,h
         with patch.object(k,'read_public',probe):
-            for x in ['www.ibb.istanbul/genel-sekreterlik/','ibb.istanbul/hamidiye-su-as/']:
+            for x in ['www.ibb.istanbul/iski/','www.ibb.istanbul/genel-sekreter-yardimciligi-1/','www.ibb.istanbul/genel-sekreterlik/','ibb.istanbul/hamidiye-su-as/']:
                 try: print('LEN',len(k.fetch_page('https://'+x)))
                 except Exception as e: print('STOP',s.reason(e))
