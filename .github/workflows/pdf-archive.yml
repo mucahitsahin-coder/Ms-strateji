@@ -16,6 +16,9 @@ on:
   schedule:
     - cron: '47 1,9,17 * * *' # IETT: 04:47, 12:47, 20:47 Istanbul
     - cron: '27 3 * * *' # ISKI: 06:27 Istanbul
+    - cron: '17 4 * * *' # IBB-GUNDEM: 07:17 Istanbul
+    - cron: '37 5 * * *' # ISKI-SP-RAPOR: 08:37 Istanbul
+    - cron: '17 7 * * *' # SAYISTAY-RAPOR: 10:17 Istanbul
 
 permissions:
   contents: read
@@ -57,8 +60,8 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
           PYTHONUNBUFFERED: "1"
-          PDF_SOURCE: ${{ github.event_name == 'schedule' && (github.event.schedule == '27 3 * * *' && 'ISKI-RAPOR' || 'IETT-RAPOR') || inputs.source }}
-          PDF_LIMIT: ${{ (github.event_name == 'schedule' && github.event.schedule != '27 3 * * *' || inputs.source == 'IETT-RAPOR') && '4' || '2' }}
+          PDF_SOURCE: ${{ github.event_name == 'schedule' && (github.event.schedule == '27 3 * * *' && 'ISKI-RAPOR' || github.event.schedule == '17 4 * * *' && 'IBB-GUNDEM' || github.event.schedule == '37 5 * * *' && 'ISKI-SP-RAPOR' || github.event.schedule == '17 7 * * *' && 'SAYISTAY-RAPOR' || 'IETT-RAPOR') || inputs.source }}
+          PDF_LIMIT: ${{ (github.event_name == 'schedule' && github.event.schedule == '47 1,9,17 * * *' || inputs.source == 'IETT-RAPOR') && '4' || '2' }}
 
         run: |
           python scripts/pdf_archive.py
