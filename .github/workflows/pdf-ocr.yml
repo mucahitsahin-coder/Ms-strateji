@@ -27,6 +27,9 @@ on:
           - "50"
           - "100"
 
+  schedule:
+    - cron: '23 20 * * *' # 23:23 Istanbul; bounded OCR queue
+
 permissions:
   contents: read
 
@@ -74,8 +77,8 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
-          OCR_SOURCE: ${{ inputs.source }}
-          OCR_PAGE_LIMIT: ${{ inputs.page_limit }}
+          OCR_SOURCE: ${{ github.event_name == 'schedule' && 'ALL' || inputs.source }}
+          OCR_PAGE_LIMIT: ${{ github.event_name == 'schedule' && '10' || inputs.page_limit }}
           PYTHONUNBUFFERED: "1"
           OMP_THREAD_LIMIT: "2"
 
