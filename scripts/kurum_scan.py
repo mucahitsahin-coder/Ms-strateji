@@ -7,9 +7,9 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.error import HTTPError
 from urllib.parse import urljoin, urlunsplit
-from urllib.request import Request, build_opener
+from urllib.request import build_opener
 from urllib.robotparser import RobotFileParser
-from .istirak_scan import Api, public_url, NoRedirect, UA, MAX_BODY, extract
+from .istirak_scan import Api, public_url, NoRedirect, UA, MAX_BODY, extract, read_public, reason
 
 HOSTS={"www.ibb.istanbul","ibb.istanbul"}
 
@@ -25,16 +25,11 @@ def canonical_target(current, location, slug=None):
         raise ValueError("Redirect loses unit identity")
     return target
 
-def canonical_get(url, limit, opener, slug=None, before=lambda _:None):
+def canonical_get(url, limit, opener, slug=None, before=lambda _:None, sleep=time.sleep):
     target=url
     for attempt in range(3):
-        before(target)
         try:
-            with opener.open(Request(target,headers={"User-Agent":UA,"Accept-Encoding":"identity"}), timeout=15) as response:
-                if response.geturl()!=target: raise ValueError("Unexpected redirect")
-                raw=response.read(limit+1)
-                if len(raw)>limit: raise ValueError("Response too large")
-                return raw,response.headers
+            return read_public(opener,target,limit,sleep,before)
         except HTTPError as e:
             if e.code not in (301,302,307,308) or attempt==2 or not e.headers.get("Location"):
                 raise
@@ -54,7 +49,7 @@ def fetch_page(url, opener=None, sleep=time.sleep):
         if origin not in policies:
             robots_url=urlunsplit((t.scheme,t.netloc,"/robots.txt","",""))
             try:
-                data,_=canonical_get(robots_url,100_000,opener)
+                data,_=canonical_get(robots_url,100_000,opener,sleep=sleep)
             except HTTPError as e:
                 if e.code!=404: raise
                 policies[origin]=None
@@ -71,7 +66,7 @@ def fetch_page(url, opener=None, sleep=time.sleep):
             if rate: delay=max(delay,rate.seconds/rate.requests)
             if delay>15: raise ValueError("Robots delay exceeds batch budget")
         sleep(delay)
-    raw,headers=canonical_get(url,MAX_BODY,opener,slug,before)
+    raw,headers=canonical_get(url,MAX_BODY,opener,slug,before,sleep)
     if headers.get_content_type()!="text/html": raise ValueError("HTML expected")
     return extract(raw,headers.get_content_charset() or "utf-8")
 
@@ -136,7 +131,7 @@ def run(api, mode, fetch=fetch_page, pause=time.sleep):
             save(api,row,body)
             print(row["agent_code"],row["unit_code"],"SAVED",len(body))
         except Exception as e:
-            print(row["agent_code"],row["unit_code"],"FAILED",type(e).__name__,getattr(e,"code",""))
+            print(row["agent_code"],row["unit_code"],"FAILED",type(e).__name__,reason(e))
             failures+=1
         pause(2)
     print("ATTEMPTED",len(selected),"FAILED",failures)
