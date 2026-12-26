@@ -1,6 +1,6 @@
 import unittest
 from datetime import date
-from scripts.kurum_scan import pilot_rows,scheduled_rows,validate,run
+from scripts.kurum_scan import pilot_rows,scheduled_rows,validate,run,canonical_target,fetch_page
 
 def row(code,agent,kind="sube"):
     return {"unit_code":code,"unit_name":code,"unit_kind":kind,"agent_code":agent,
@@ -32,3 +32,33 @@ class Tests(unittest.TestCase):
             raise ValueError("test")
         self.assertEqual(run(Fake(),"pilot",fetch,lambda _:None),2)
         self.assertEqual(len(seen),2)
+
+class RedirectTests(unittest.TestCase):
+    def test_unit_canonical(self):
+        self.assertEqual(canonical_target("https://www.ibb.istanbul/unit","https://ibb.istanbul/ibb/unit/","unit"),"https://ibb.istanbul/ibb/unit/")
+    def test_disallow_other_host(self):
+        with self.assertRaises(ValueError): canonical_target("https://www.ibb.istanbul/unit","https://other.istanbul/unit","unit")
+    def test_disallow_generic_page(self):
+        with self.assertRaises(ValueError): canonical_target("https://www.ibb.istanbul/unit","/","unit")
+    def test_robots_canonical(self):
+        self.assertEqual(canonical_target("https://www.ibb.istanbul/robots.txt","https://ibb.istanbul/robots.txt"),"https://ibb.istanbul/robots.txt")
+    def test_live_fetch_model(self):
+        from urllib.error import HTTPError
+        from email.message import Message
+        class Response:
+            def __init__(self,url,body):
+                self.url=url; self.body=body; self.headers=Message(); self.headers["Content-Type"]="text/html; charset=utf-8"
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+            def geturl(self): return self.url
+            def read(self,n): return self.body[:n]
+        class Opener:
+            def open(self,req,timeout):
+                url=req.full_url
+                if url=="https://www.ibb.istanbul/unit":
+                    h=Message(); h["Location"]="https://ibb.istanbul/ibb/unit/"
+                    raise HTTPError(url,301,"Moved",h,None)
+                if url.endswith("/robots.txt"):
+                    return Response(url,b"User-agent: *\nAllow: /")
+                return Response(url,b"<main><p>"+b"verified public text "*20+b"</p></main>")
+        self.assertIn("verified public text",fetch_page("https://www.ibb.istanbul/unit",Opener(),lambda _:None))
