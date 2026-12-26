@@ -1,5 +1,8 @@
 """Bounded institutional-page snapshots; no AI calls or link traversal."""
 import hashlib
+import socket
+from urllib.error import URLError
+from urllib.parse import urljoin
 import json
 import os
 import re
@@ -65,18 +68,76 @@ def extract(raw, charset="utf-8"):
         result = result[:MAX_TEXT] + "\n[METIN KAPSAM SINIRI: devamı okunmadı]"
     return result
 
+def transient(e):
+    if isinstance(e, HTTPError):
+        return e.code in (408,502,503,504) and not (e.headers or {}).get("Retry-After")
+    cause = getattr(e, "reason", e)
+    return isinstance(cause, (TimeoutError, ConnectionResetError)) or (
+        isinstance(cause, socket.gaierror) and cause.errno == socket.EAI_AGAIN)
+
+def read_public(opener, target, limit, sleep, before):
+    for attempt in range(2):
+        before(target)
+        try:
+            req = Request(target, headers={"User-Agent":UA,"Accept-Encoding":"identity"})
+            with opener.open(req, timeout=10) as r:
+                if r.geturl() != target:
+                    raise ValueError("Unexpected redirect")
+                body = r.read(limit+1)
+                if len(body)>limit:
+                    raise ValueError("Response too large")
+                return body,r.headers
+        except (URLError, OSError) as e:
+            if attempt or not transient(e):
+                raise
+            if isinstance(e, HTTPError):
+                e.close()
+            sleep(3)
+
+def reason(e):
+    if isinstance(e,HTTPError):
+        return "HTTP_" + str(e.code)
+    if transient(e):
+        return "NETWORK_TRANSIENT"
+    if isinstance(e,URLError):
+        return "NETWORK_OTHER"
+    allowed = {
+        "Unexpected redirect","Response too large","Robots policy denies access",
+        "Robots delay exceeds batch budget","Insufficient HTML text","HTML expected",
+        "Redirect outside approved IBB host or path","Unexpected robots target",
+        "Redirect loses unit identity","Unapproved URL","DB capacity guard",
+        "Document routing mismatch","Unit routing mismatch","Version unverified",
+        "Version not verified","Redirect blocked"
+    }
+    return str(e).upper().replace(" ","_") if str(e) in allowed else "OTHER"
+
 def fetch_page(url, opener=None, sleep=time.sleep):
     p = public_url(url)
     opener = opener or build_opener(NoRedirect())
     robots_url = urlunsplit((p.scheme, p.netloc, "/robots.txt", "", ""))
+    delay = 1
+    policy = None
+    def before(target):
+        if policy and not policy.can_fetch(UA,target):
+            raise ValueError("Robots policy denies access")
+        sleep(max(1,delay))
     def get(target, limit):
-        with opener.open(Request(target, headers={"User-Agent": UA, "Accept-Encoding":"identity"}), timeout=15) as r:
-            if r.geturl() != target:
-                raise ValueError("Unexpected redirect")
-            body = r.read(limit+1)
-            if len(body) > limit:
-                raise ValueError("Response too large")
-            return body, r.headers
+        robots_request = target == robots_url
+        for hop in range(3):
+            try:
+                return read_public(opener,target,limit,sleep,
+                                   (lambda _:None) if robots_request else before)
+            except HTTPError as e:
+                location = (e.headers or {}).get("Location")
+                if hop == 2 or e.code not in (301,302,307,308) or not location:
+                    raise
+                dest = urljoin(target,location)
+                parsed = public_url(dest)
+                if (parsed.netloc != p.netloc or parsed.query or
+                    (robots_request and parsed.path.rstrip("/") != "/robots.txt")):
+                    raise ValueError("Redirect blocked")
+                e.close()
+                target = dest
     try:
         robots, _ = get(robots_url, 100_000)
     except HTTPError as e:
@@ -93,7 +154,6 @@ def fetch_page(url, opener=None, sleep=time.sleep):
             delay = max(delay, rate.seconds / rate.requests)
         if delay > 15:
             raise ValueError("Robots delay exceeds batch budget")
-        sleep(max(1,delay))
     raw, headers = get(url, MAX_BODY)
     if headers.get_content_type() != "text/html":
         raise ValueError("HTML expected")
@@ -165,7 +225,7 @@ def run(api, group, fetch=fetch_page):
             print(row["company_code"],"SAVED",len(text))
         except Exception as e:
             failures+=1
-            print(row["company_code"],"FAILED",type(e).__name__,getattr(e,"code",""))
+            print(row["company_code"],"FAILED",type(e).__name__,reason(e))
         time.sleep(1)
     return failures
 
