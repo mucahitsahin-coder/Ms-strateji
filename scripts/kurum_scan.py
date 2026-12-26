@@ -5,7 +5,76 @@ import re
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from .istirak_scan import Api, fetch_page, public_url
+from urllib.error import HTTPError
+from urllib.parse import urljoin, urlunsplit
+from urllib.request import Request, build_opener
+from urllib.robotparser import RobotFileParser
+from .istirak_scan import Api, public_url, NoRedirect, UA, MAX_BODY, extract
+
+HOSTS={"www.ibb.istanbul","ibb.istanbul"}
+
+def canonical_target(current, location, slug=None):
+    target=urljoin(current,location)
+    p=public_url(target)
+    if p.hostname not in HOSTS or p.query:
+        raise ValueError("Redirect outside approved IBB host or path")
+    segments=p.path.strip("/").split("/")
+    if slug is None:
+        if segments!=["robots.txt"]: raise ValueError("Unexpected robots target")
+    elif slug not in segments:
+        raise ValueError("Redirect loses unit identity")
+    return target
+
+def canonical_get(url, limit, opener, slug=None, before=lambda _:None):
+    target=url
+    for attempt in range(3):
+        before(target)
+        try:
+            with opener.open(Request(target,headers={"User-Agent":UA,"Accept-Encoding":"identity"}), timeout=15) as response:
+                if response.geturl()!=target: raise ValueError("Unexpected redirect")
+                raw=response.read(limit+1)
+                if len(raw)>limit: raise ValueError("Response too large")
+                return raw,response.headers
+        except HTTPError as e:
+            if e.code not in (301,302,307,308) or attempt==2 or not e.headers.get("Location"):
+                raise
+            target=canonical_target(target,e.headers["Location"],slug)
+    raise ValueError("Redirect limit")
+
+def fetch_page(url, opener=None, sleep=time.sleep):
+    p=public_url(url)
+    if p.hostname not in HOSTS: raise ValueError("Unapproved unit host")
+    slug=p.path.strip("/").split("/")[-1]
+    if not slug: raise ValueError("Missing unit identity")
+    opener=opener or build_opener(NoRedirect())
+    policies={}
+    def before(target):
+        t=public_url(target)
+        origin=(t.scheme,t.netloc)
+        if origin not in policies:
+            robots_url=urlunsplit((t.scheme,t.netloc,"/robots.txt","",""))
+            try:
+                data,_=canonical_get(robots_url,100_000,opener)
+            except HTTPError as e:
+                if e.code!=404: raise
+                policies[origin]=None
+            else:
+                policy=RobotFileParser()
+                policy.parse(data.decode("utf-8",errors="replace").splitlines())
+                policies[origin]=policy
+        policy=policies[origin]
+        delay=1
+        if policy:
+            if not policy.can_fetch(UA,target): raise ValueError("Robots policy denies access")
+            delay=max(1,policy.crawl_delay(UA) or 1)
+            rate=policy.request_rate(UA)
+            if rate: delay=max(delay,rate.seconds/rate.requests)
+            if delay>15: raise ValueError("Robots delay exceeds batch budget")
+        sleep(delay)
+    raw,headers=canonical_get(url,MAX_BODY,opener,slug,before)
+    if headers.get_content_type()!="text/html": raise ValueError("HTML expected")
+    return extract(raw,headers.get_content_charset() or "utf-8")
+
 
 BATCH = 5
 
