@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import urljoin, urlunsplit
 from urllib.request import build_opener
 from urllib.robotparser import RobotFileParser
-from .istirak_scan import Api, public_url, NoRedirect, UA, MAX_BODY, extract, read_public, reason
+from .istirak_scan import Api, public_url, NoRedirect, UA, MAX_BODY, profile, DirectoryOnly, save_directory, read_public, reason
 
 HOSTS={"www.ibb.istanbul","ibb.istanbul"}
 
@@ -68,7 +68,7 @@ def fetch_page(url, opener=None, sleep=time.sleep):
         sleep(delay)
     raw,headers=canonical_get(url,MAX_BODY,opener,slug,before,sleep)
     if headers.get_content_type()!="text/html": raise ValueError("HTML expected")
-    return extract(raw,headers.get_content_charset() or "utf-8")
+    return profile(raw,headers.get_content_charset() or "utf-8",url)
 
 
 BATCH = 5
@@ -127,7 +127,12 @@ def run(api, mode, fetch=fetch_page, pause=time.sleep):
     failures=0
     for row in selected:
         try:
+            row=dict(row,source_url=row["source_url"].rstrip("/")+"/")
             body=fetch(row["source_url"])
+            if isinstance(body,DirectoryOnly):
+                save_directory(api,row,body)
+                print(row["agent_code"],row["unit_code"],"DIRECTORY_ONLY")
+                continue
             save(api,row,body)
             print(row["agent_code"],row["unit_code"],"SAVED",len(body))
         except Exception as e:

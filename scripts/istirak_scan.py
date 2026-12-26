@@ -68,6 +68,52 @@ def extract(raw, charset="utf-8"):
         result = result[:MAX_TEXT] + "\n[METIN KAPSAM SINIRI: devamı okunmadı]"
     return result
 
+class DirectoryOnly:
+    """Official navigation record. Never a text version."""
+    def __init__(self, title, slug, sections):
+        self.metadata = {"scope":"official_directory_only", "page_title":title,
+                         "slug":slug, "sections":sections, "full_text":False}
+
+def profile(raw, charset, url):
+    p=public_url(url)
+    if p.hostname in {"ibb.istanbul","www.ibb.istanbul"}:
+        html=raw.decode(charset,errors="replace")
+        slug=p.path.strip("/")
+        ids=re.findall(r'\bparent-slug="([a-z0-9-]+)"',html)
+        if ids:
+            title=re.search(r'<title[^>]*>([^<>]{1,160})\s*\| IBB</title>',html)
+            sections=sorted(set(re.findall(r'href="#([a-z-]{2,40})"',html)))
+            if ids != [slug] or not title or len(sections)<2:
+                raise ValueError("Directory mismatch")
+            if not re.search(r'<(?:article|p)\b',html,re.I):
+                return DirectoryOnly(title[1].strip(),slug,sections)
+            try:
+                return extract(raw,charset)
+            except ValueError as exc:
+                if str(exc)!="Insufficient HTML text": raise
+                return DirectoryOnly(title[1].strip(),slug,sections)
+    return extract(raw,charset)
+
+def save_directory(api,row,page):
+    unit="unit_code" in row
+    code=("IBB-BIRIM-"+row["unit_code"].upper() if unit else "ISTIRAK-"+row["company_code"])
+    url=row["source_url"] if unit else row["official_website"]
+    if public_url(url).path.strip("/") != page.metadata["slug"]:
+        raise ValueError("Directory mismatch")
+    api.capacity()
+    api.call("POST","discovered_documents",{"on_conflict":"source_code,document_url"},{
+        "source_code":code,"agent_code":row["agent_code"],
+        "title":row["unit_name"] if unit else row["company_name"],
+        "document_url":url,"listing_url":row.get("roster_url") or url,
+        "status":"discovered","source_metadata":page.metadata
+    },"resolution=ignore-duplicates,return=minimal")
+    result=api.call("GET","discovered_documents",{"source_code":"eq."+code,
+        "document_url":"eq."+url,"select":"id,agent_code,source_metadata"})
+    if len(result)!=1 or result[0]["agent_code"]!=row["agent_code"]:
+        raise ValueError("Directory mismatch")
+    if result[0]["source_metadata"]!=page.metadata:
+        raise ValueError("Directory changed")
+
 def transient(e):
     if isinstance(e, HTTPError):
         return e.code in (408,502,503,504) and not (e.headers or {}).get("Retry-After")
@@ -107,7 +153,7 @@ def reason(e):
         "Redirect outside approved IBB host or path","Unexpected robots target",
         "Redirect loses unit identity","Unapproved URL","DB capacity guard",
         "Document routing mismatch","Unit routing mismatch","Version unverified",
-        "Version not verified","Redirect blocked"
+        "Version not verified","Redirect blocked","Directory mismatch","Directory changed"
     }
     return str(e).upper().replace(" ","_") if str(e) in allowed else "OTHER"
 
@@ -157,7 +203,7 @@ def fetch_page(url, opener=None, sleep=time.sleep):
     raw, headers = get(url, MAX_BODY)
     if headers.get_content_type() != "text/html":
         raise ValueError("HTML expected")
-    return extract(raw, headers.get_content_charset() or "utf-8")
+    return profile(raw, headers.get_content_charset() or "utf-8",url)
 
 class Api:
     def __init__(self, base, key):
@@ -203,6 +249,11 @@ class Api:
         saved = self.call("GET","document_versions",{"document_id":"eq."+rows[0]["id"],"sha256":"eq."+digest,"select":"id"})
         if len(saved)!=1: raise ValueError("Version not verified")
 
+FALLBACKS = {
+    "BELBIM": "https://ibb.istanbul/belbim-as/",
+    "BOGAZICI-YONETIM": "https://ibb.istanbul/bogazici-yonetim-as/",
+}
+
 def group_for(day):
     return "IST-%03d" % (day.toordinal()%6+1)
 
@@ -220,7 +271,22 @@ def run(api, group, fetch=fetch_page):
             if row["agent_code"]!=group or not re.fullmatch(r"[A-Z0-9-]+",row["company_code"]):
                 raise ValueError("Bad routing")
             if not row["website_evidence_url"]: raise ValueError("Evidence missing")
-            text=fetch(row["official_website"])
+            try:
+                text=fetch(row["official_website"])
+            except OSError as exc:
+                alternate=FALLBACKS.get(row["company_code"])
+                if not alternate or not transient(exc):
+                    raise
+                print(row["company_code"],"PRIMARY_UNAVAILABLE",reason(exc))
+                row=dict(row,official_website=alternate,website_source_kind="municipality_profile",
+                         website_evidence_url=alternate)
+                text=fetch(alternate)
+                if not isinstance(text,DirectoryOnly):
+                    raise ValueError("Directory mismatch")
+            if isinstance(text,DirectoryOnly):
+                save_directory(api,row,text)
+                print(row["company_code"],"DIRECTORY_ONLY")
+                continue
             api.save(row,text)
             print(row["company_code"],"SAVED",len(text))
         except Exception as e:

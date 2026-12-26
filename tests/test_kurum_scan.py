@@ -121,3 +121,44 @@ class NetworkTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     s.fetch_page(url,op,lambda _:None)
                 self.assertEqual(op.open.call_count,2)
+
+class ProfileTests(unittest.TestCase):
+    html=b'<title>TEST | IBB</title><div parent-slug="test"><a href="#haberler"></a><a href="#iletisim"></a></div>'
+    url="https://www.ibb.istanbul/test/"
+    def test_identity_and_empty(self):
+        from scripts.istirak_scan import profile
+        for html in (self.html.replace(b'"test"',b'"other"'),b"",b"<title>TEST | IBB</title>"):
+            with self.assertRaises(ValueError):
+                profile(html,"utf-8",self.url)
+
+    def test_directory_not_text(self):
+        from scripts.istirak_scan import profile,DirectoryOnly
+        from unittest.mock import Mock
+        page=profile(self.html,"utf-8",self.url)
+        self.assertIsInstance(page,DirectoryOnly)
+        api=Mock()
+        api.call.side_effect=[[row("test","DB-001")],None,[dict(agent_code="DB-001",source_metadata=page.metadata)]]
+        def read(url):
+            self.assertEqual(url,self.url)
+            return page
+        self.assertEqual(run(api,"pilot",read,lambda _:None),0)
+        self.assertFalse(any(x.args[1]=="document_versions" for x in api.call.call_args_list))
+        self.assertFalse(page.metadata["full_text"])
+
+    def test_no_http_redirect(self):
+        with self.assertRaises(ValueError):
+            canonical_target(self.url,"http://www.ibb.istanbul/test/","test")
+
+    def test_fallback_only_transient(self):
+        from scripts import istirak_scan as s
+        from unittest.mock import Mock,patch
+        from urllib.error import HTTPError
+        api=Mock()
+        api.call.return_value=[dict(company_code=c,agent_code="IST-001",official_website="https://belbim.istanbul/",website_evidence_url=self.url)
+                               for c in ["BELBIM","A","B","C","D"]]
+        for error,n in [(TimeoutError(),6),(HTTPError(self.url,403,"denied",{},None),5)]:
+            fetch=Mock(side_effect=[error]+[s.DirectoryOnly("BELBİM","belbim-as",["iletisim","haberler"])]*(n-5)+["x"*300]*4)
+            with patch.object(s.time,"sleep"),patch.object(s,"save_directory") as save:
+                self.assertEqual(s.run(api,"IST-001",fetch),6-n)
+                self.assertEqual(save.call_count,n-5)
+                self.assertEqual(fetch.call_count,n)
