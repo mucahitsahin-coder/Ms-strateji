@@ -4,8 +4,7 @@ on:
 
   workflow_dispatch:
 
-  schedule:
-    - cron: "17 5,17 * * *"
+  # Manual legacy workflow only. Scheduled jobs: pdf-archive.yml and pdf-ocr.yml.
 
 permissions:
   contents: read
