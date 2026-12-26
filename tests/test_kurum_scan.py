@@ -138,10 +138,11 @@ class Probe(unittest.TestCase):
             print('GET',url,len(data),h.get_content_type())
             if 'robots.txt' not in url:
                 t=data.decode(errors='replace')
-                print('PATHS', [p for p in dict.fromkeys(re.findall('href="(/[a-z0-9/-]+)"',t)) if any(w in p for w in ('gorev','genel-sekreter','hakkimizda','iletisim','hamidiye'))][:15])
+                print("PATHS",re.findall('(?:href|src)="([^"?]+)"',t)[:40])
+                print("WHY",re.findall(r'<(?:main|article|section|script|button|div)[^>]{0,155}>',t)[:36])
                 print('JS', '__NEXT_DATA__' in t,'__NUXT' in t,'<main' in t)
             return data,h
         with patch.object(k,'read_public',probe):
-            for x in ['www.ibb.istanbul/genel-sekreterlik','www.ibb.istanbul/genel-sekreterlik/','ibb.istanbul/hamidiye-su-as/']:
+            for x in ['www.ibb.istanbul/genel-sekreterlik/','ibb.istanbul/hamidiye-su-as/']:
                 try: print('LEN',len(k.fetch_page('https://'+x)))
                 except Exception as e: print('STOP',s.reason(e))
