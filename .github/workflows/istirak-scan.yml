@@ -1,0 +1,43 @@
+name: MS STRATEJI Istirak Kaynak Merkezi
+on:
+  pull_request:
+    paths:
+      - scripts/istirak_scan.py
+      - tests/test_istirak_scan.py
+      - .github/workflows/istirak-scan.yml
+  workflow_dispatch:
+    inputs:
+      group:
+        description: "Besli istirak grubu"
+        type: choice
+        required: true
+        default: IST-001
+        options: [IST-001, IST-002, IST-003, IST-004, IST-005, IST-006]
+  schedule:
+    - cron: '43 10 * * *' # 13:43 Istanbul; five pages/day
+permissions:
+  contents: read
+concurrency:
+  group: ms-istirak-scan-${{ github.event_name == 'pull_request' && github.ref || 'live' }}
+  cancel-in-progress: false
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Tests
+        run: python -m unittest discover -s tests -p test_istirak_scan.py -v
+      - name: Five verified sources
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+          ISTIRAK_GROUP: ${{ inputs.group || '' }}
+          PYTHONUNBUFFERED: "1"
+        run: python -m scripts.istirak_scan
